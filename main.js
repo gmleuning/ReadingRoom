@@ -3,41 +3,43 @@
  * Library Reader: a keyboard-first reader for a vault that is a library of PDFs.
  *
  *  - Library view (left sidebar): instant catalogue search, Folders, Pinned, Recent, Noted.
- *  - Book notes view (right sidebar): one '<book>.notes.md' per book under a notes folder
- *    outside the vault (default: a 'Notes' folder beside it).
+ *  - Source notes, in CORE's format: one Markdown note per book inside the vault, opened in
+ *    Obsidian's own editor beside the PDF (Alt+N). Quotations come in from the PDF's right-click
+ *    menu as '> text (p. N)'; Alt+G inserts '(p. N) '.
  *  - Text search view: find a phrase in this book or the whole library, 20 words each side.
- *  - Reference desk (main tab): newest and recently opened books, recent annotations,
- *    books needing fixes, and a running list of requests.
+ *  - Reference desk (main tab, after AAAAARG as CORE draws it): newest books, projects, recently
+ *    opened, recent annotations, requests and books needing fixes; Scripts, Ask, Tweak and backup.
+ *  - Project desks: a folder per project with its desk page, key questions, key ideas and working files.
  *
  * Plain CommonJS so it needs no build step. Desktop only (uses Node's fs).
  */
 const obsidian = require('obsidian');
-const { Plugin, ItemView, Notice, PluginSettingTab, Setting, Menu, setIcon } = obsidian;
+const { Plugin, ItemView, Notice, PluginSettingTab, Setting, Menu, Modal, SuggestModal, FuzzySuggestModal,
+  MarkdownView, MarkdownRenderer, TFile, TFolder, setIcon, normalizePath } = obsidian;
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const crypto = require('crypto');
 
 const VIEW_LIBRARY = 'library-reader-list';
-const VIEW_NOTES = 'library-reader-notes';
+const VIEW_NOTES_OLD = 'library-reader-notes';   // the 0.2 notes panel; closed if a saved layout still holds it
 const VIEW_SEARCH = 'library-reader-search';
 const VIEW_DESK = 'library-reader-desk';
-const NOTE_SUFFIX = '.notes.md';
+const VIEW_PROJECT = 'library-reader-project';
+const OLD_NOTE_SUFFIX = '.notes.md';
+const WORDMARK = 'LIBRARY';    // the ghost letters across the black bar
 const LIMIT = 400;
 const RECENT_MAX = 200;
 
 const DEFAULT_SETTINGS = {
   // library
-  notesFolder: '',            // empty = LIBRARY_NOTES, else the 'Notes' folder beside the vault
+  notesFormat: 'core',        // 0.3: source notes inside the vault (0.2 kept '<book>.notes.md' outside it)
+  notesFolder: '_Notes',      // vault folder of source notes, mirroring the library's folders
+  legacyNotesFolder: '',      // the old '<book>.notes.md' folder outside the vault, for "Convert old notes"
   excludeFolders: '',         // vault folders that are not part of the library (one per line)
   listCap: 400,               // rows shown outside Folders view
   recentMax: 200,             // books kept in Recent
   recentOnEmpty: 50,          // recent books shown under an empty search box
-  openPanelsOnStart: true,    // put Library and Book notes in the sidebars if they are missing
-  // notes
-  mono: false,
-  autosaveMs: 1000,
-  pageRef: 'p. {page} ',      // Alt+G; {page} is the viewer's current page
+  openPanelsOnStart: true,    // put Library in the left sidebar if it is missing
   // text search
   searchCap: 500,
   contextWords: 20,
@@ -48,25 +50,29 @@ const DEFAULT_SETTINGS = {
   requestsFile: 'New requests.md',   // running list of books to get (vault path)
   fixesFile: 'Library fixes.md',     // where "Export fixes" writes (vault path)
   largeMB: 100,               // books bigger than this are listed as "Too large"
+  // projects, scripts, Claude
+  projectsFolder: '_Projects',
+  scriptsFolder: '_Code',     // desk scripts live in '<this>/Desk Scripts'
+  claudeProjectId: '',        // the Reading Room's own Claude project, opened by Tweak
+  // backup
+  backupTarget: 'I:\\My Drive\\_ReadingRoom',
+  backupLogFolder: '_Backups',
+  backupLog: '',
+  lastBackup: 0,
   // web reference (Alt+R): a web page kept in the right sidebar
   rogettaUrl: 'https://gmleuning.github.io/Rogetta/',
-  // appearance (empty = follow the Obsidian theme / built-in default)
+  // appearance of the side panels (empty = follow the Obsidian theme / built-in default); the desks are fixed white, as CORE's
   titleFont: 'Georgia, "Iowan Old Style", serif',
   uiFont: '',
-  notesFont: 'Georgia, "Iowan Old Style", serif',
-  monoFont: '',
   titleSize: 14.5,
   metaSize: 12,
-  notesSize: 14.5,
-  notesLineHeight: 1.55,
   rowSpacing: 'normal',       // compact | normal | roomy
   accentColor: '',
   pinColor: '',
   hitColor: '',
-  notesBackground: '',
 };
-const STYLE_VARS = ['--lr-title-font', '--lr-ui-font', '--lr-notes-font', '--lr-mono-font', '--lr-title-size', '--lr-meta-size',
-  '--lr-notes-size', '--lr-notes-lh', '--lr-row-pad', '--lr-accent', '--lr-pin', '--lr-hit', '--lr-notes-bg'];
+const OLD_NOTE_SETTINGS = ['mono', 'autosaveMs', 'pageRef', 'notesFont', 'monoFont', 'notesSize', 'notesLineHeight', 'notesBackground'];
+const STYLE_VARS = ['--lr-title-font', '--lr-ui-font', '--lr-title-size', '--lr-meta-size', '--lr-row-pad', '--lr-accent', '--lr-pin', '--lr-hit'];
 const ROW_PAD = { compact: '2px 12px 3px', normal: '5px 12px 6px', roomy: '9px 12px 10px' };
 
 // ================================================================ filename parsing (server.py)
@@ -118,6 +124,93 @@ const day = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${p
 const clock = (d = new Date()) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+const plural = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/** From CORE: a safe file name. */
+const cleanName = s => String(s).replace(/:/g, ' - ').replace(/[\\/*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
+/** From CORE: "3 days ago". */
+const agoText = t => { if (!t) return ''; const m = Math.round((Date.now() - t) / 60000); if (m < 1) return 'just now'; if (m < 60) return `${m} min ago`; const h = Math.round(m / 60); if (h < 24) return `${h} h ago`; const d = Math.round(h / 24); return d === 1 ? 'yesterday' : `${d} days ago`; };
+/** A vault folder setting as a clean relative path ('' for none). */
+const vaultDir = s => { const t = String(s || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); return t ? normalizePath(t) : ''; };
+const inFolder = (p, dir) => !!dir && (p === dir || p.startsWith(dir + '/'));
+
+/** From CORE: the mark vocabulary. A line that starts with one of these words and a colon is a mark. */
+const MARK_RE = /^\s*(?:[-*]\s+)?(claim|move|situation|evidence|use|quarrel|dull):/i;
+/** The books a source note's file: property may point at (CORE's pdfOf, widened from PDFs to any book). */
+const BOOK_FILE = /\.(pdf|epub|djvu|mobi|docx?|rtf|odt|lit|prc|azw3|pages)$/i;
+
+/** From CORE: text selected in a PDF, tidied: broken lines joined, hyphenated words mended, ligatures and stray spaces fixed. */
+function cleanPdfText(s) {
+  const han = '\\u3040-\\u30FF\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uF900-\\uFAFF';   // kana and Han are written without spaces
+  let t = String(s || '').replace(/\r/g, '').replace(/[\u00AD\u200B\uFEFF]/g, '')
+    .replace(/\uFB00/g, 'ff').replace(/\uFB01/g, 'fi').replace(/\uFB02/g, 'fl').replace(/\uFB03/g, 'ffi').replace(/\uFB04/g, 'ffl')
+    .replace(/[\u00A0\u2000-\u200A\u202F]/g, ' ');
+  t = t.replace(/(\p{L})[-\u2010][ \t]*\n\s*(\p{Ll})/gu, '$1$2');                                   // co-\noperation
+  t = t.replace(/(\p{L}[-\u2010])[ \t]*\n\s*(?=\p{Lu})/gu, '$1');                                  // post-\nStructuralism keeps its hyphen
+  t = t.replace(new RegExp('([' + han + '])[ \\t]*\\n[ \\t]*(?=[' + han + '])', 'g'), '$1');       // line break inside Chinese or Japanese
+  t = t.replace(/\s*\n\s*/g, ' ');                                                                   // every other line break is a space
+  t = t.replace(new RegExp('([' + han + '])[ \\t]+(?=[' + han + '])', 'g'), '$1');                 // spaces the text layer puts between Han or kana
+  t = t.replace(/[ \t]{2,}/g, ' ');
+  t = t.replace(/ +([,.;\)\]”’])/g, '$1').replace(/([\(\[“‘]) +/g, '$1');
+  return t.trim();
+}
+/** From CORE: how a quotation from a PDF is written into a note. Change this one function to change the format. */
+function pdfBlock(text, page) { return '> ' + text + (page ? ` (p. ${page})` : ''); }
+
+/** What the desk needs from a source note: its marks, and its newest quoted, marked or written line. */
+function readNote(text) {
+  const body = String(text).replace(/\r\n?/g, '\n').replace(/^---\n[\s\S]*?\n---\n?/, '');
+  let marks = 0, lastPlain = '';
+  const quoted = [];
+  for (const raw of body.split('\n')) {
+    const l = raw.trim();
+    if (!l) continue;
+    if (MARK_RE.test(l)) { marks++; quoted.push(l.replace(/^[-*]\s+/, '')); }
+    else if (/^>\s*\S/.test(l)) quoted.push(l.replace(/^>\s*/, ''));
+    else if (!/^(!\[\[|#|---)/.test(l)) lastPlain = l;
+  }
+  return { marks, last: quoted.length ? quoted[quoted.length - 1] : lastPlain };
+}
+
+// ---------------------------------------------------------------- from CORE: '## Heading' sections of a page
+function mdSection(lines, name) {
+  const re = new RegExp('^##\\s+' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*$', 'i');
+  const from = lines.findIndex(l => re.test(l));
+  if (from < 0) return null;
+  let to = from + 1;
+  while (to < lines.length && !/^#{1,2}\s/.test(lines[to])) to++;
+  return { from, to };
+}
+function mdSectionBody(text, name) { const L = String(text).split('\n'); const s = mdSection(L, name); return s ? L.slice(s.from + 1, s.to).join('\n').trim() : ''; }
+/** Replace a section's body, or add the section (before another section if named, else at the end). */
+function mdSetSection(text, name, body, before) {
+  const L = String(text).split('\n'), s = mdSection(L, name);
+  const b = String(body || '').trim() ? String(body).trim().split('\n') : [];
+  const block = b.length ? ['## ' + name, '', ...b, ''] : ['## ' + name, ''];
+  if (s) { L.splice(s.from, s.to - s.from, ...block); return L.join('\n'); }
+  const at = before ? mdSection(L, before) : null;
+  if (at) { L.splice(at.from, 0, ...block); return L.join('\n'); }
+  return L.join('\n').replace(/\s*$/, '\n\n') + block.join('\n');
+}
+/** Add a line at the end of a section (making the section if it is missing). */
+function mdAppendLine(text, name, line) {
+  const L = String(text).split('\n'), s = mdSection(L, name);
+  if (!s) return mdSetSection(text, name, line, 'Notes');
+  let at = s.to; while (at > s.from + 1 && !L[at - 1].trim()) at--;
+  if (at === s.from + 1) { L.splice(at, 0, '', line); return L.join('\n'); }
+  L.splice(at, 0, line);
+  return L.join('\n');
+}
+/** Plain bullets in a section (not checkboxes), with their line indexes. */
+function mdBullets(text, name) {
+  const L = String(text).split('\n'), s = mdSection(L, name), out = [];
+  if (!s) return out;
+  for (let i = s.from + 1; i < s.to; i++) { const m = /^\s*(?:[-*]|\d+[.)])\s+(?!\[[ xX]\])(.*\S)/.exec(L[i]); if (m) out.push({ text: m[1], line: i, raw: L[i] }); }
+  return out;
+}
+/** From CORE: "_WorkshopAnnotationsDesk.md" from "Workshop Annotations". */
+const projectDeskFileName = title => '_' + (cleanName(title).replace(/[^\p{L}\p{N}\s]/gu, ' ').trim().split(/\s+/).filter(Boolean)
+  .map(w => w[0].toUpperCase() + w.slice(1)).join('') || 'Project') + 'Desk.md';
 
 function makeItem(file) {
   const p = file.path;
@@ -151,7 +244,7 @@ function matcher(q) {
   return it => toks.every(t => it.h.includes(t));
 }
 
-// ================================================================ notes file format (server.py)
+// ================================================================ the 0.2 notes format (read only, for "Convert old notes")
 function splitNote(text) {
   if (text.startsWith('---\n')) {
     const end = text.indexOf('\n---\n', 3);
@@ -169,150 +262,27 @@ function fmGet(lines, key) {
   }
   return null;
 }
-function fmSet(lines, key, value) {  // change one key in place; other keys (Obsidian tags) are left alone
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].split(':')[0].trim() === key) { lines[i] = `${key}: ${value}`; return; }
+/** Frontmatter lines grouped by key, a key's indented list lines kept with it. */
+function fmBlocks(lines) {
+  const out = [];
+  for (const l of lines) {
+    const m = /^([^\s:#-][^:]*):(.*)$/.exec(l);
+    if (m) out.push({ key: m[1].trim(), value: m[2].trim(), lines: [l] });
+    else if (out.length) out[out.length - 1].lines.push(l);
   }
-  lines.push(`${key}: ${value}`);
+  return out;
 }
-const joinNote = (lines, body) => '---\n' + lines.join('\n') + '\n---\n\n' + body;
-
 function readText(p) {  // universal newlines, BOM dropped, like Python's encoding='utf-8-sig'
   return fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
 }
-function mtimeOf(p) { return fs.statSync(p, { bigint: true }).mtimeNs.toString(); }
-function isFile(p) { try { return fs.statSync(p).isFile(); } catch (_) { return false; } }
-
-/** Write beside the target, then swap it in, so a crash never leaves half a file. */
-function writeAtomic(p, text) {
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  const tmp = path.join(path.dirname(p), '.' + path.basename(p) + '.tmp');  // dot: Obsidian ignores it
-  fs.writeFileSync(tmp, text, 'utf8');
-  for (let attempt = 0; ; attempt++) {
-    try { fs.renameSync(tmp, p); return; }
-    catch (e) {
-      // another program reading the file can briefly block the swap on Windows
-      if (attempt >= 4 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
-      const until = Date.now() + 100; while (Date.now() < until) { /* wait */ }
-    }
-  }
+function insidePath(base, full) {
+  const b = path.resolve(base).toLowerCase(), r = path.resolve(full).toLowerCase();
+  return r === b || r.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
 }
-
-class NotesStore {
-  constructor(plugin) { this.plugin = plugin; this.hashCache = new Map(); }
-  get root() { return this.plugin.notesRoot(); }
-  get lib() { return this.plugin.libRoot(); }
-
-  static inside(base, full) {
-    const b = path.resolve(base).toLowerCase(), r = path.resolve(full).toLowerCase();
-    return r === b || r.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
-  }
-  static clean(rel) {
-    const parts = String(rel || '').replace(/\\/g, '/').split('/').filter(Boolean);
-    if (!parts.length || parts.some(p => p === '.' || p === '..')) return null;
-    return parts;
-  }
-  /** Catalogue path -> its notes file under the notes folder, refusing anything outside it. */
-  noteFile(rel) {
-    const parts = NotesStore.clean(rel);
-    if (!parts) return null;
-    const full = path.join(this.root, ...parts.slice(0, -1), parts[parts.length - 1] + NOTE_SUFFIX);
-    return NotesStore.inside(this.root, full) ? full : null;
-  }
-  libFile(rel) {
-    const parts = NotesStore.clean(rel);
-    if (!parts) return null;
-    const full = path.join(this.lib, ...parts);
-    return NotesStore.inside(this.lib, full) ? full : null;
-  }
-  /** [size, sha1 of the first 1 MiB]. Survives renames, so a renamed book can find its notes. */
-  bookId(full) {
-    const st = fs.statSync(full, { bigint: true });
-    const key = full + '|' + st.size + '|' + st.mtimeNs;
-    if (!this.hashCache.has(key)) {
-      const fd = fs.openSync(full, 'r');
-      try {
-        const buf = Buffer.alloc(Math.min(1 << 20, Number(st.size)));
-        let got = 0;
-        while (got < buf.length) { const n = fs.readSync(fd, buf, got, buf.length - got, got); if (!n) break; got += n; }
-        this.hashCache.set(key, crypto.createHash('sha1').update(buf.subarray(0, got)).digest('hex'));
-      } finally { fs.closeSync(fd); }
-    }
-    return [Number(st.size), this.hashCache.get(key)];
-  }
-  /** Catalogue paths of books that have a notes file, most recently written first. */
-  listNoted() {
-    const out = [];
-    const walk = (dir, relDir) => {
-      let ents;
-      try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
-      for (const e of ents) {
-        if (e.name.startsWith('.')) continue;
-        const full = path.join(dir, e.name);
-        if (e.isDirectory()) walk(full, relDir ? relDir + '/' + e.name : e.name);
-        else if (e.name.endsWith(NOTE_SUFFIX)) {
-          let m; try { m = fs.statSync(full).mtimeMs; } catch (_) { continue; }
-          const book = e.name.slice(0, -NOTE_SUFFIX.length);
-          out.push([m, relDir ? relDir + '/' + book : book]);
-        }
-      }
-    };
-    walk(this.root, '');
-    out.sort((a, b) => b[0] - a[0]);
-    return out.map(x => x[1]);
-  }
-  /** A notes file whose book no longer exists but whose size and hash match this book. */
-  findMoved(full) {
-    const [size, digest] = this.bookId(full);
-    for (const old of this.listNoted()) {
-      const lf = this.libFile(old);
-      if (!lf || fs.existsSync(lf)) continue;
-      try {
-        const lines = splitNote(readText(this.noteFile(old)))[0];
-        if (fmGet(lines, 'size') === String(size) && fmGet(lines, 'hash') === digest) return old;
-      } catch (_) { /* unreadable: skip */ }
-    }
-    return null;
-  }
-  getNote(rel) {
-    const nf = this.noteFile(rel), full = this.libFile(rel);
-    if (!nf || !full) throw new Error('Not a library path: ' + rel);
-    if (isFile(nf)) return { exists: true, text: splitNote(readText(nf))[1], mtime: mtimeOf(nf), file: nf };
-    let moved = null;
-    try { moved = this.findMoved(full); } catch (_) { /* book unreadable */ }
-    return { exists: false, text: '', mtime: null, file: nf, moved };
-  }
-  /** mtime is what the editor last saw (null for no file). A mismatch means the file was
-   *  changed elsewhere, e.g. in Obsidian, and it is not overwritten unless forced. */
-  saveNote(rel, text, mtime, force) {
-    const nf = this.noteFile(rel), full = this.libFile(rel);
-    if (!nf || !full) throw new Error('Not a library path: ' + rel);
-    const exists = isFile(nf);
-    const cur = exists ? mtimeOf(nf) : null;
-    if (cur !== mtime && !force) {
-      return { conflict: true, exists, mtime: cur, text: exists ? splitNote(readText(nf))[1] : '' };
-    }
-    if (!exists && !text.trim()) return { exists: false, mtime: null };  // don't create empty files
-    const lines = exists ? splitNote(readText(nf))[0] : [];
-    const [size, digest] = this.bookId(full);
-    fmSet(lines, 'pdf', JSON.stringify(rel));
-    fmSet(lines, 'size', size);
-    fmSet(lines, 'hash', digest);
-    if (fmGet(lines, 'created') === null) fmSet(lines, 'created', day());
-    writeAtomic(nf, joinNote(lines, text.trimEnd() + '\n'));
-    return { exists: true, mtime: mtimeOf(nf), file: nf };
-  }
-  /** Move the notes of a renamed book to the book's new name. */
-  relinkNote(rel, old) {
-    const src = this.noteFile(old), dst = this.noteFile(rel), full = this.libFile(rel);
-    if (!src || !dst || !full || !isFile(src) || fs.existsSync(dst)) return false;
-    if (this.findMoved(full) !== old) return false;
-    const [lines, body] = splitNote(readText(src));
-    fmSet(lines, 'pdf', JSON.stringify(rel));
-    writeAtomic(dst, joinNote(lines, body));
-    fs.unlinkSync(src);
-    return true;
-  }
+function cleanRel(rel) {
+  const parts = String(rel || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  if (!parts.length || parts.some(p => p === '.' || p === '..')) return null;
+  return parts;
 }
 
 // ================================================================ full-text search helpers
@@ -467,7 +437,7 @@ class TextIndex {
   }
 
   async extract(it, onPage) {
-    const full = this.plugin.notes.libFile(it.p);
+    const full = this.plugin.libFile(it.p);
     if (it.s > this.plugin.settings.maxIndexMB * 1048576) throw new Error(`larger than ${this.plugin.settings.maxIndexMB} MB`);
     const pdfjs = await obsidian.loadPdfJs();
     const buf = await fsp.readFile(full);
@@ -586,10 +556,109 @@ function pdfParts(leaf) {
     return { viewer, bus };
   } catch (_) { return {}; }
 }
-function pdfPage(leaf) {
+function leafPage(leaf) {
   const { viewer } = pdfParts(leaf);
   const n = viewer && viewer.currentPageNumber;
   return typeof n === 'number' && n > 0 ? n : null;
+}
+
+// ================================================================ modals (from CORE)
+class PickModal extends SuggestModal {
+  constructor(app, items, label, onPick, render) { super(app); this.items = items; this.onPick = onPick; this.rend = render; this.picked = false; this.setPlaceholder(label); }
+  getSuggestions(q) { q = q.toLowerCase(); return this.items.filter(i => (typeof i === 'string' ? i : i.label).toLowerCase().includes(q)).slice(0, 300); }
+  renderSuggestion(i, el) { if (this.rend) this.rend(i, el); else el.setText(typeof i === 'string' ? i : i.label); }
+  selectSuggestion(v, e) { this.picked = true; super.selectSuggestion(v, e); }
+  onChooseSuggestion(i) { this.picked = true; this.onPick(i); }
+}
+function pick(app, items, label, render) {
+  return new Promise(res => {
+    const m = new PickModal(app, items, label, v => res(v), render);
+    const oc = m.onClose.bind(m);
+    m.onClose = () => { oc(); setTimeout(() => { if (!m.picked) res(null); }, 50); };
+    m.open();
+  });
+}
+/** A one-line question in a modal. */
+class AskModal extends Modal {
+  constructor(app, title, label, value, onDone) { super(app); this.t = title; this.l = label; this.v = value; this.onDone = onDone; }
+  onOpen() {
+    this.titleEl.setText(this.t);
+    this.contentEl.createDiv({ cls: 'lr-box-sub', text: this.l });
+    const i = this.contentEl.createEl('input', { type: 'text', cls: 'lr-input' }); i.value = this.v || '';
+    setTimeout(() => i.focus(), 30);
+    i.onkeydown = e => { if (e.key === 'Enter' && i.value.trim()) { this.close(); this.onDone(i.value.trim()); } };
+  }
+  onClose() { this.contentEl.empty(); }
+}
+/** AskModal as a promise: the answer, or null if it was closed. */
+function ask(app, title, label, value) {
+  return new Promise(res => {
+    let done = false;
+    const m = new AskModal(app, title, label, value, v => { done = true; res(v); });
+    const oc = m.onClose.bind(m);
+    m.onClose = () => { oc(); setTimeout(() => { if (!done) res(null); }, 50); };
+    m.open();
+  });
+}
+/** Choose any file in the vault. */
+class FileSuggest extends FuzzySuggestModal {
+  constructor(app, onPick) { super(app); this.onPick = onPick; this.setPlaceholder('Which file is this for?'); }
+  getItems() { return this.app.vault.getFiles().filter(f => !f.path.includes('/node_modules/')); }
+  getItemText(f) { return f.path; }
+  onChooseItem(f) { this.onPick(f); }
+}
+
+// ================================================================ desk builders (from CORE: yellow link row, side box, box item, the black bar)
+function yellowLinks(el, links) {
+  const p = el.createDiv({ cls: 'lr-yellow' });
+  links.forEach(([t, fn], i) => { if (i) p.appendText(' | '); const a = p.createEl('a', { text: t }); a.onclick = fn; });
+  return p;
+}
+function sideBox(el, title) {
+  el.createDiv({ cls: 'lr-side-h', text: title });
+  return el.createDiv({ cls: 'lr-box' });
+}
+function boxItem(box, title, sub, onclick) {
+  const it = box.createDiv({ cls: 'lr-box-item' + (onclick ? ' lr-click' : '') });
+  if (title) it.createDiv({ cls: 'lr-box-title', text: title });
+  if (sub) it.createDiv({ cls: 'lr-box-sub', text: sub });
+  if (onclick) it.onclick = onclick;
+  return it;
+}
+/** The black bar across the top of every desk: ghost wordmark, the library's links, Scripts, Ask, Tweak, the catalogue search. */
+function topBar(view, el, here) {
+  const plugin = view.plugin;
+  const bar = el.createDiv({ cls: 'lr-bar' });
+  const ghost = bar.createDiv({ cls: 'lr-bar-ghost' });
+  for (const ch of WORDMARK) ghost.createSpan({ text: ch });
+  const left = bar.createDiv({ cls: 'lr-bar-nav' });
+  left.createDiv({ cls: 'lr-bar-logo', text: '▤', attr: { title: 'Reference desk' } }).onclick = () => plugin.openDesk();
+  const link = (id, t, fn) => { const a = left.createEl('a', { cls: 'lr-bar-link' + (id === here ? ' lr-on' : ''), text: t }); a.onclick = fn; return a; };
+  link('desk', 'Desk', () => plugin.openDesk());
+  link('library', 'Library', () => plugin.focusLibrary());
+  link('search', 'Text search', () => plugin.openTextSearch());
+  link('noted', 'Noted', () => plugin.focusLibrary('noted'));
+  const sc = link('scripts', 'Scripts ▾', async () => {
+    const menu = new Menu();
+    const list = await plugin.deskScripts();
+    if (!list.length) menu.addItem(i => i.setTitle(`No scripts in ${plugin.scriptsDir()}`).setDisabled(true));
+    const proj = view instanceof ProjectDeskView ? view.file() : null;
+    for (const s of list) menu.addItem(i => { i.setTitle(s.name).onClick(() => plugin.runScript(s.path, proj)); if (s.description && i.setTooltip) i.setTooltip(s.description); });
+    const r = sc.getBoundingClientRect();
+    menu.showAtPosition({ x: r.left, y: r.bottom + 4 });
+  });
+  link('ask', 'Ask', async () => { try { new Notice(await plugin.askClaude(view), 8000); } catch (e) { plugin.log('ask claude failed: ' + (e && e.stack || e)); new Notice('Ask Claude failed: ' + (e && e.message || e)); } });
+  link('tweak', 'Tweak', async () => { try { new Notice(await plugin.tweak(), 8000); } catch (e) { plugin.log('tweak failed: ' + (e && e.stack || e)); new Notice('Tweak failed: ' + (e && e.message || e)); } });
+  const right = bar.createDiv({ cls: 'lr-bar-right' });
+  const form = right.createDiv({ cls: 'lr-bar-search' });
+  const q = form.createEl('input', { type: 'search', attr: { placeholder: 'Search the catalogue', spellcheck: 'false' } });
+  const go = form.createEl('button', { attr: { 'aria-label': 'Search' } });
+  setIcon(go, 'search');
+  const run = () => { const v = q.value.trim(); if (v) plugin.searchLibrary(v); };
+  q.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); run(); } });
+  go.addEventListener('click', run);
+  view.count = right.createDiv({ cls: 'lr-bar-count' });
+  return bar;
 }
 
 // ================================================================ Library view
@@ -621,7 +690,7 @@ class LibraryView extends ItemView {
     nav.createSpan('lr-sp');
     const rescan = nav.createEl('button', { cls: 'lr-icon', attr: { title: 'Rescan the library folder', 'aria-label': 'Rescan' } });
     setIcon(rescan, 'refresh-cw');
-    rescan.addEventListener('click', () => { this.plugin.buildCatalog(); this.plugin.refreshNoted(); });
+    rescan.addEventListener('click', () => { this.plugin.buildCatalog(); this.plugin.rebuildNotes(); });
     this.crumbs = root.createDiv('lr-crumbs');
     this.list = root.createDiv('lr-list');
     const footer = root.createDiv('lr-footer');
@@ -726,9 +795,10 @@ class LibraryView extends ItemView {
     const nf = norm(it.f);
     const showDir = this.mode !== 'folders' && it.f && !(it.an && (it.an.includes(nf) || nf.includes(it.an)));
     const where = showDir ? (meta ? ' · ' : '') + esc(it.f) : '';
+    const mk = p.marksOf(it.p);
     const cls = (p.pins[it.p] ? ' lr-pin' : '') + (p.notedSet.has(it.p) ? ' lr-noted' : '') + (p.currentBook === it.p ? ' lr-current' : '');
     return `<div class="lr-row${cls}" data-i="${i}" title="${esc(it.p)}"><div class="lr-t">${esc(it.t)}</div>` +
-      `<div class="lr-m">${esc(meta)}${where} · ${fmtSize(it.s)}${it.e !== 'pdf' ? `<span class="lr-x">${esc(it.e)}</span>` : ''}</div></div>`;
+      `<div class="lr-m">${esc(meta)}${where} · ${fmtSize(it.s)}${mk ? ' · ' + plural(mk, 'mark') : ''}${it.e !== 'pdf' ? `<span class="lr-x">${esc(it.e)}</span>` : ''}</div></div>`;
   }
   render(note, q) {
     const n = this.shown();
@@ -772,202 +842,6 @@ class LibraryView extends ItemView {
       if (k === 'Backspace' || k === 'ArrowLeft') { done(); return this.up(); }
       if (k === 'ArrowRight') { const x = this.items[this.sel]; if (x && x.k === 'dir') { done(); this.cd(x.path); } }
     }
-  }
-}
-
-// ================================================================ Book notes view (web/notes.js)
-class NotesView extends ItemView {
-  constructor(leaf, plugin) {
-    super(leaf);
-    this.plugin = plugin;
-    this.doc = null;   // { rel, mtime, dirty, blocked }
-    this.timer = 0;
-  }
-  getViewType() { return VIEW_NOTES; }
-  getDisplayText() { return 'Book notes'; }
-  getIcon() { return 'pencil'; }
-
-  draftKey(rel) { return 'library-reader:' + this.app.appId + ':notes-draft:' + rel; }
-  draftGet(rel) { try { return JSON.parse(localStorage.getItem(this.draftKey(rel))); } catch (_) { return null; } }
-  draftSet(rel, v) { try { localStorage.setItem(this.draftKey(rel), JSON.stringify(v)); } catch (_) { /* ignore */ } }
-  draftDel(rel) { try { localStorage.removeItem(this.draftKey(rel)); } catch (_) { /* ignore */ } }
-
-  async onOpen() {
-    const root = this.contentEl;
-    root.empty(); root.addClass('lr-notes');
-    const head = root.createDiv('lr-nhead');
-    this.title = head.createDiv('lr-ntitle');
-    this.statusEl = head.createSpan('lr-nstatus');
-    this.pinBtn = head.createEl('button', { attr: { title: 'Pin or unpin this book' } });
-    this.pinBtn.addEventListener('click', () => this.doc && this.plugin.togglePin(this.plugin.byPath.get(this.doc.rel)));
-    const ext = head.createEl('button', { text: '↗', attr: { title: 'Open in the default Windows program' } });
-    ext.addEventListener('click', () => this.doc && this.plugin.openExternal(this.doc.rel));
-    const mono = head.createEl('button', { text: 'Aa', attr: { title: 'Serif or monospace (Alt+M)' } });
-    mono.addEventListener('click', () => { this.toggleMono(); this.ta.focus(); });
-    this.bar = root.createDiv('lr-nbar'); this.bar.hide();
-    this.ta = root.createEl('textarea', { cls: 'lr-ntext', attr: { spellcheck: 'true',
-      placeholder: 'Open a book in the library, then write as you read. Alt+G inserts a page reference. Alt+N goes back to the book.' } });
-    this.ta.readOnly = true;
-    this.toggleMono(!!this.plugin.settings.mono);
-
-    // First writing of the day at the end of the notes gets a date header. Typing inside
-    // older text (correcting yesterday's notes) does not.
-    this.ta.addEventListener('beforeinput', e => { if (e.inputType.startsWith('insert')) this.ensureHeader(); });
-    this.ta.addEventListener('input', () => {
-      if (!this.doc) return;
-      this.doc.dirty = true;
-      if (!this.doc.blocked) this.status('Editing…');
-      this.draftSet(this.doc.rel, { text: this.ta.value, base: this.doc.mtime });
-      clearTimeout(this.timer); this.timer = window.setTimeout(() => this.save(), Math.max(200, this.plugin.settings.autosaveMs || 1000));
-    });
-    this.ta.addEventListener('keydown', e => {
-      const k = e.key.toLowerCase();
-      if (e.altKey && k === 'g') {
-        e.preventDefault(); e.stopPropagation();
-        if (!this.doc || this.ta.readOnly) return;
-        const pg = this.plugin.currentPage(this.doc.rel);
-        this.ensureHeader();
-        const tpl = this.plugin.settings.pageRef || 'p. {page} ';
-        // no page known: keep the text up to {page}, ready to type the number
-        document.execCommand('insertText', false, pg ? tpl.replace(/\{page\}/g, pg) : tpl.split('{page}')[0]);
-      } else if (e.altKey && k === 'm') { e.preventDefault(); e.stopPropagation(); this.toggleMono(); }
-    });
-    this.registerDomEvent(this.ta, 'blur', () => this.save());
-    if (this.plugin.currentBook) this.load(this.plugin.currentBook);
-    else this.showEmpty();
-  }
-  async onClose() { this.save(); }
-
-  status(msg, warn = false) { this.statusEl.setText(msg); this.statusEl.toggleClass('lr-warn', warn); }
-  setBar(build) {
-    this.bar.empty();
-    if (!build) { this.bar.hide(); this.ta.readOnly = !this.doc; return; }
-    build(this.bar); this.bar.show(); this.ta.readOnly = true;
-  }
-  showEmpty() {
-    this.title.setText('No book open'); this.title.title = '';
-    this.ta.value = ''; this.ta.readOnly = true; this.status('');
-    this.pinBtn.setText('☆');
-  }
-  syncPin() {
-    if (!this.pinBtn) return;
-    const on = this.doc && this.plugin.pins[this.doc.rel];
-    this.pinBtn.setText(on ? '★' : '☆');
-    this.pinBtn.toggleClass('lr-on', !!on);
-  }
-  toggleMono(on = !this.contentEl.hasClass('lr-mono')) {
-    this.contentEl.toggleClass('lr-mono', on);
-    if (this.plugin.settings.mono !== on) { this.plugin.settings.mono = on; this.plugin.saveState(); }
-  }
-  ensureHeader() {
-    const ta = this.ta;
-    if (!this.doc || ta.readOnly) return;
-    const end = ta.value.length;
-    if (ta.selectionStart !== end || ta.selectionEnd !== end) return;
-    if (new RegExp('^## ' + day() + '\\b', 'm').test(ta.value)) return;
-    const body = ta.value.replace(/\s+$/, '');
-    ta.value = (body ? body + '\n\n' : '') + '## ' + day() + ' ' + clock() + '\n';
-    ta.selectionStart = ta.selectionEnd = ta.value.length;
-  }
-  focusEnd() {
-    this.ta.focus();
-    this.ta.selectionStart = this.ta.selectionEnd = this.ta.value.length;
-    this.ta.scrollTop = this.ta.scrollHeight;
-  }
-
-  load(rel, opts = {}) {
-    if (!this.ta) return;   // not drawn yet (Obsidian opens sidebar views lazily); onOpen loads the current book
-    if (!opts.force && this.doc && this.doc.rel === rel) { if (opts.focus) this.focusEnd(); return; }
-    if (this.doc) this.save();   // flush the book we are leaving
-    clearTimeout(this.timer);
-    this.doc = null; this.setBar(null);
-    const it = this.plugin.byPath.get(rel);
-    this.title.setText(it ? it.t : rel.split('/').pop().replace(/\.[^.]+$/, ''));
-    this.title.title = rel;
-    let j;
-    try { j = this.plugin.notes.getNote(rel); }
-    catch (e) {
-      this.ta.value = ''; this.status('Notes folder not reachable', true);
-      this.setBar(b => {
-        b.createSpan({ text: `Cannot read the notes folder (${this.plugin.notesRoot()}): ${e.message}` });
-        b.createEl('button', { text: 'Retry' }).addEventListener('click', () => this.load(rel, { force: true, focus: true }));
-      });
-      return;
-    }
-    const draft = this.draftGet(rel);
-    this.doc = { rel, mtime: j.mtime, dirty: false, blocked: false };
-    this.ta.readOnly = false;
-    this.ta.value = j.text;
-    this.status(j.exists ? '' : 'No notes yet');
-    this.syncPin();
-    if (draft && draft.text === j.text) this.draftDel(rel);
-    else if (draft && draft.base === j.mtime) { this.ta.value = draft.text; this.doc.dirty = true; this.save(); }  // unsaved writing from last time
-    else if (draft) { this.ta.value = draft.text; this.doc.dirty = true; this.conflict(j); }
-    else if (j.moved) this.offerRelink(rel, j.moved);
-    this.ta.selectionStart = this.ta.selectionEnd = this.ta.value.length;
-    this.ta.scrollTop = this.ta.scrollHeight;
-    if (opts.focus) this.focusEnd();
-  }
-  /** Coming back to Obsidian: pick up writing done meanwhile elsewhere. */
-  refresh() {
-    if (!this.ta) return;
-    const d = this.doc;
-    if (!d || d.dirty || d.blocked) return;
-    let j; try { j = this.plugin.notes.getNote(d.rel); } catch (_) { return; }
-    if (j.mtime !== d.mtime) {
-      d.mtime = j.mtime; this.ta.value = j.text;
-      this.ta.selectionStart = this.ta.selectionEnd = this.ta.value.length; this.ta.scrollTop = this.ta.scrollHeight;
-    }
-  }
-  conflict(j) {
-    const d = this.doc;
-    d.blocked = true;
-    this.status('Changed elsewhere', true);
-    this.setBar(b => {
-      b.createSpan({ text: `This notes file was ${j.exists ? 'changed' : 'deleted'} elsewhere after it was loaded here.` });
-      b.createEl('button', { text: "Use the file's version" }).addEventListener('click', () => {
-        this.draftDel(d.rel);
-        Object.assign(d, { mtime: j.mtime, dirty: false, blocked: false });
-        this.setBar(null); this.ta.value = j.text; this.status('Loaded the file'); this.focusEnd();
-      });
-      b.createEl('button', { text: "Keep what's here" }).addEventListener('click', () => {
-        d.blocked = false; d.dirty = true; this.setBar(null); this.save(true); this.ta.focus();
-      });
-    });
-  }
-  offerRelink(rel, old) {
-    this.setBar(b => {
-      b.createSpan().innerHTML = `Notes exist for this book under its old name: <i>${esc(old)}</i>`;
-      b.createEl('button', { text: 'Move them to this book' }).addEventListener('click', () => {
-        let ok = false;
-        try { ok = this.plugin.notes.relinkNote(rel, old); } catch (e) { console.error(e); }
-        if (ok) { this.plugin.refreshNoted(); this.load(rel, { force: true, focus: true }); }
-        else this.status('Could not move the notes', true);
-      });
-      b.createEl('button', { text: 'Start new notes' }).addEventListener('click', () => { this.setBar(null); this.ta.focus(); });
-    });
-  }
-  save(force = false) {
-    clearTimeout(this.timer);
-    if (!this.ta) return;
-    const d = this.doc;
-    if (!d || !d.dirty || d.blocked) return;
-    const text = this.ta.value;
-    d.dirty = false;
-    let r;
-    try { r = this.plugin.notes.saveNote(d.rel, text, d.mtime, force); }
-    catch (e) {
-      console.error('Library Reader: saving notes failed', e);
-      d.dirty = true;  // the draft in local storage still holds the text
-      if (this.doc === d) { this.status('Could not write the file; kept a draft, retrying', true); this.timer = window.setTimeout(() => this.save(), 5000); }
-      return;
-    }
-    if (r.conflict) { d.dirty = true; if (this.doc === d) this.conflict(r); return; }
-    const wasNoted = this.plugin.notedSet.has(d.rel);
-    d.mtime = r.mtime;
-    this.draftDel(d.rel);
-    if (this.doc === d) this.status(r.exists ? 'Saved ' + clock() : 'No notes yet');
-    if (r.exists && !wasNoted) this.plugin.refreshNoted();
   }
 }
 
@@ -1176,8 +1050,9 @@ class TextSearchView extends ItemView {
   openHit(h) { if (h) this.plugin.openAt(h.rel, h.page, h.term, this.word.checked); }
 }
 
-// ================================================================ Reference desk (a front page modelled on AAAARG)
-const DESK_ROWS = 6;
+// ================================================================ Reference desk (AAAAARG, in CORE's markup)
+const DESK_ROWS = 12;
+const SIDE_ROWS = 6;
 const FIX_LABELS = {
   ocr: ['Needs OCR', 'PDFs with no text layer (scans): they cannot be searched or quoted.'],
   large: ['Too large', 'Files over the size limit set in settings.'],
@@ -1202,45 +1077,14 @@ class ReferenceDeskView extends ItemView {
   getIcon() { return 'book-open-text'; }
 
   async onOpen() {
-    const root = this.contentEl, p = this.plugin;
-    root.empty(); root.addClass('lr-desk');
-    const bar = root.createDiv('lr-desk-bar');
-    bar.createDiv({ cls: 'lr-desk-ghost', text: 'REFERENCE' });
-    const brand = bar.createDiv('lr-desk-brand');
-    setIcon(brand, 'book-open-text');
-    const nav = bar.createDiv('lr-desk-nav');
-    const link = (text, fn) => { const a = nav.createEl('a', { text }); a.addEventListener('click', fn); return a; };
-    link('Library', () => p.focusLibrary());
-    link('Text search', () => p.openTextSearch());
-    link('Noted', () => p.focusLibrary('noted'));
-    const form = bar.createDiv('lr-desk-search');
-    this.q = form.createEl('input', { type: 'search', attr: { placeholder: 'Search the catalogue', spellcheck: 'false' } });
-    const go = form.createEl('button', { attr: { 'aria-label': 'Search' } });
-    setIcon(go, 'search');
-    const run = () => { const q = this.q.value.trim(); if (q) p.searchLibrary(q); };
-    this.q.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); run(); } });
-    go.addEventListener('click', run);
-    bar.createDiv('lr-sp');
-    this.count = bar.createDiv('lr-desk-count');
-
-    const cols = root.createDiv('lr-desk-cols');
-    this.main = cols.createDiv('lr-desk-main');
-    const side = cols.createDiv('lr-desk-side');
-    const links = side.createDiv('lr-desk-links');
-    const hl = (text, fn) => { const a = links.createEl('a', { cls: 'lr-desk-hl', text }); a.addEventListener('click', fn); return a; };
-    hl('new requests', () => p.openRequests());
-    links.appendText(' | ');
-    hl('export fixes', () => p.exportFixes());
-    const add = side.createDiv('lr-desk-add');
-    this.req = add.createEl('input', { type: 'text', attr: { placeholder: 'Request a book: author, title…' } });
-    this.req.addEventListener('keydown', async e => {
-      if (e.key !== 'Enter' || !this.req.value.trim()) return;
-      e.preventDefault();
-      await p.addRequest(this.req.value.trim());
-      this.req.value = '';
-    });
-    this.sideBody = side.createDiv();
-    this.unsub = p.textIndex.onChange(() => this.schedule(3000));
+    const c = this.contentEl;
+    c.empty(); c.addClass('lr-desk'); c.addClass('lr-aaa');
+    topBar(this, c, 'desk');
+    const page = c.createDiv({ cls: 'lr-page' });
+    const cols = page.createDiv({ cls: 'lr-cols' });
+    this.main = cols.createDiv({ cls: 'lr-main' });
+    this.side = cols.createDiv({ cls: 'lr-side' });
+    this.unsub = this.plugin.textIndex.onChange(() => this.schedule(3000));
     this.render();
   }
   async onClose() { clearTimeout(this.renderTimer); if (this.unsub) this.unsub(); }
@@ -1250,103 +1094,515 @@ class ReferenceDeskView extends ItemView {
     this.renderTimer = window.setTimeout(() => { this.renderTimer = 0; this.render(); }, ms);
   }
 
+  /** A book in CORE's entry style: bold black title, grey byline, small description beneath. */
   entry(parent, it, when) {
     const p = this.plugin;
-    const row = parent.createDiv('lr-desk-entry');
-    const head = row.createDiv('lr-desk-head');
-    const t = head.createEl('a', { cls: 'lr-desk-title', text: it.t, attr: { title: it.p } });
-    if (p.notedSet.has(it.p)) t.addClass('lr-noted');
-    if (p.pins[it.p]) t.addClass('lr-pin');
-    t.addEventListener('click', e => p.openItem(it, e.shiftKey || e.ctrlKey || e.metaKey));
-    t.addEventListener('contextmenu', e => { e.preventDefault(); p.itemMenu(it).showAtMouseEvent(e); });
+    const e = parent.createDiv({ cls: 'lr-entry' });
+    const t = e.createDiv({ cls: 'lr-entry-t' });
+    const a = t.createEl('a', { cls: 'lr-entry-title', text: it.t, attr: { title: it.p } });
+    if (p.notedSet.has(it.p)) a.addClass('lr-noted');
+    if (p.pins[it.p]) a.addClass('lr-pin');
+    a.addEventListener('click', ev => p.openItem(it, ev.shiftKey || ev.ctrlKey || ev.metaKey));
+    a.addEventListener('contextmenu', ev => { ev.preventDefault(); p.itemMenu(it).showAtMouseEvent(ev); });
     const by = [it.a, it.y].filter(Boolean).join(', ');
-    if (by) head.createSpan({ cls: 'lr-desk-by', text: ' ' + by });
-    const desc = row.createDiv('lr-desk-desc');
-    const meta = [it.f, fmtSize(it.s), it.e !== 'pdf' ? it.e.toUpperCase() : '', when].filter(Boolean).join(' · ');
-    desc.setText(meta); desc.addClass('lr-desk-meta');
-    p.describe(it).then(d => {
-      if (!d || !desc.isConnected) return;
-      desc.removeClass('lr-desk-meta'); desc.setText(d); desc.title = meta;
+    if (by) t.createSpan({ cls: 'lr-entry-by', text: ' ' + by });
+    const d = e.createDiv({ cls: 'lr-entry-d lr-entry-meta' });
+    const mk = p.marksOf(it.p);
+    const meta = [it.f, fmtSize(it.s), it.e !== 'pdf' ? it.e.toUpperCase() : '', mk ? plural(mk, 'mark') : '', when].filter(Boolean).join(' · ');
+    d.setText(meta);
+    p.describe(it).then(s => {
+      if (!s || !d.isConnected) return;
+      d.removeClass('lr-entry-meta'); d.setText(s); d.title = meta;
     });
-  }
-  section(parent, label, items, stampOf) {
-    parent.createDiv({ cls: 'lr-desk-dots', text: '.....' });
-    parent.createDiv({ cls: 'lr-desk-section', text: label });
-    if (!items.length) { parent.createDiv({ cls: 'lr-note', text: 'Nothing yet.' }); return; }
-    let last = '';
-    for (const [it, ts] of items) {
-      const lab = dayLabel(ts);
-      if (lab !== last) { parent.createDiv({ cls: 'lr-desk-day', text: lab }); last = lab; }
-      this.entry(parent, it, stampOf ? stampOf(ts) : '');
-    }
   }
 
   async render() {
     if (!this.main) return;
     const p = this.plugin, seq = ++this.seq;
     const top = this.contentEl.scrollTop;
-    this.count.setText(p.catalog.length ? `${p.catalog.length.toLocaleString()} items` : 'Loading…');
+    if (this.count) this.count.setText(p.catalog.length ? `${p.catalog.length.toLocaleString()} items` : 'Loading…');
 
-    // left: newest added, then last opened
+    // ---- left, wide: the newest books, grouped by day
     const main = createDiv();
-    const newest = p.catalog.filter(it => DOC_EXT.has(it.e)).sort((a, b) => b.c - a.c).slice(0, DESK_ROWS).map(it => [it, it.c]);
-    this.section(main, 'newest', newest);
-    const opened = p.recent.map(([rel, ts]) => [p.byPath.get(rel), ts]).filter(x => x[0]).slice(0, DESK_ROWS);
-    this.section(main, 'recently opened', opened, ts => 'opened ' + clock(new Date(ts)));
-
-    // right: last annotations, then books needing fixes
-    const side = createDiv();
-    const reqs = await p.openRequests(true);
-    if (seq !== this.seq) return;
-    if (reqs.length) {
-      const box = side.createDiv('lr-desk-box');
-      box.createDiv({ cls: 'lr-desk-boxhead', text: `Requests (${reqs.length})` });
-      for (const r of reqs.slice(0, 5)) box.createDiv({ cls: 'lr-desk-item lr-desk-small', text: r });
-      if (reqs.length > 5) box.createDiv({ cls: 'lr-desk-more', text: `${reqs.length - 5} more in the requests file` });
+    main.createDiv({ cls: 'lr-section-h', text: 'Newest' });
+    const newest = p.catalog.filter(it => DOC_EXT.has(it.e)).sort((a, b) => b.c - a.c).slice(0, DESK_ROWS);
+    if (!newest.length) main.createDiv({ cls: 'lr-note', text: p.catalog.length ? 'Nothing yet.' : 'Loading…' });
+    let last = '';
+    for (const it of newest) {
+      const lab = dayLabel(it.c);
+      if (lab !== last) { main.createDiv({ cls: 'lr-today', text: lab }); last = lab; }
+      this.entry(main, it, '');
     }
 
-    side.createDiv({ cls: 'lr-desk-label', text: 'Recent annotations' });
-    const notes = side.createDiv('lr-desk-box');
-    const anns = p.recentAnnotations(3);
-    if (!anns.length) notes.createDiv({ cls: 'lr-desk-item lr-desk-small', text: 'No notes yet. Open a book and press Alt+N.' });
+    // ---- right, narrow, boxed
+    const side = createDiv();
+    const yl = yellowLinks(side, [['backup', () => p.backup()], ['+ new project', () => p.newProject()]]);
+    yl.firstElementChild.title = p.settings.lastBackup ? 'Last backup ' + bkWhen(p.settings.lastBackup) : 'Not backed up yet';
+
+    // projects: one box each
+    const projs = p.projects().filter(x => x.status !== 'done').map(x => Object.assign(x, p.projectStats(x))).sort((a, b) => b.changed - a.changed);
+    side.createDiv({ cls: 'lr-side-h', text: 'Projects' });
+    if (!projs.length) boxItem(side.createDiv({ cls: 'lr-box' }), '', 'No projects yet. + new project starts one.');
+    for (const pr of projs) {
+      const box = side.createDiv({ cls: 'lr-box lr-project-box' });
+      const it = boxItem(box, pr.title, pr.hasDesk ? `${plural(pr.books, 'book')} · changed ${agoText(pr.changed)}` : 'a lone page, no desk yet', () => p.openProject(pr.file));
+      if (!pr.hasDesk) {
+        const mk = it.createEl('a', { cls: 'lr-grey-link lr-make-desk', text: 'make desk' });
+        mk.addEventListener('click', ev => { ev.stopPropagation(); ev.preventDefault(); p.makeProjectDesk(pr.file); }, true);
+      }
+    }
+
+    // recently opened
+    const rb = sideBox(side, 'Recently opened');
+    const opened = p.recent.map(([rel, ts]) => [p.byPath.get(rel), ts]).filter(x => x[0]).slice(0, SIDE_ROWS);
+    if (!opened.length) boxItem(rb, '', 'Nothing opened yet.');
+    for (const [it, ts] of opened) {
+      const b = boxItem(rb, it.t, [it.a, `opened ${dayLabel(ts)} ${clock(new Date(ts))}`].filter(Boolean).join(' · '), ev => p.openItem(it, ev.shiftKey || ev.ctrlKey || ev.metaKey));
+      b.title = it.p;
+      b.addEventListener('contextmenu', ev => { ev.preventDefault(); p.itemMenu(it).showAtMouseEvent(ev); });
+    }
+
+    // recent annotations: the newest quoted or marked line of the most recently written notes
+    const ab = sideBox(side, 'Recent annotations');
+    const anns = p.recentAnnotations(5);
+    if (!anns.length) boxItem(ab, '', 'No notes yet. Open a book and press Alt+N.');
     for (const a of anns) {
       const it = p.byPath.get(a.rel);
-      const el = notes.createDiv('lr-desk-item lr-desk-click');
-      el.createDiv({ cls: 'lr-desk-ann-t', text: it ? it.t : a.rel.split('/').pop() });
-      el.createDiv({ cls: 'lr-desk-small', text: (a.when ? a.when + ' · ' : '') + a.text });
-      el.addEventListener('click', async () => { if (it) { await p.openItem(it, false); p.toggleNotes(true); } });
+      boxItem(ab, it ? it.t : a.note.basename, `${a.when}${a.text ? ' · ' + a.text : ''}`, () => p.annotate(a.note));
     }
 
+    // new requests
+    const reqs = await p.openRequests(true);
+    if (seq !== this.seq) return;
+    const qb = sideBox(side, reqs.length ? `New requests · ${reqs.length}` : 'New requests');
+    for (const r of reqs.slice(0, 5)) boxItem(qb, r);
+    if (reqs.length > 5) boxItem(qb, '', `${reqs.length - 5} more in the requests file`, () => p.openRequests());
+    const add = qb.createDiv({ cls: 'lr-box-item lr-box-add' });
+    const inp = add.createEl('input', { type: 'text', attr: { placeholder: 'Request a book: author, title… Enter' } });
+    inp.addEventListener('keydown', async e => {
+      if (e.key !== 'Enter' || !inp.value.trim()) return;
+      e.preventDefault();
+      const v = inp.value.trim(); inp.value = '';
+      await p.addRequest(v);
+    });
+    qb.createDiv({ cls: 'lr-box-item lr-box-links' }).createEl('a', { text: 'open the list' }).onclick = () => p.openRequests();
+
+    // needs fixing
     const fixes = await p.problems();
     if (seq !== this.seq) return;
-    const label = side.createDiv('lr-desk-label');
-    label.setText('Needs fixing');
-    const exp = label.createEl('button', { text: 'Export', attr: { title: 'Write every book needing a fix to one Markdown file' } });
-    exp.addEventListener('click', () => p.exportFixes());
-    const fixBox = side.createDiv('lr-desk-box');
+    const fh = side.createDiv({ cls: 'lr-side-h lr-side-h-row' });
+    fh.createSpan({ text: 'Needs fixing' });
+    fh.createEl('a', { cls: 'lr-grey-link', text: 'export', attr: { title: 'Write every book needing a fix to one Markdown file' } }).onclick = () => p.exportFixes();
+    const fb = side.createDiv({ cls: 'lr-box' });
     let any = false;
     for (const [key, [name]] of Object.entries(FIX_LABELS)) {
       const list = fixes.cats[key];
       if (!list.length) continue;
       any = true;
-      const grp = fixBox.createDiv('lr-desk-item');
-      grp.createDiv({ cls: 'lr-desk-fixhead', text: `${name} (${list.length.toLocaleString()})` });
+      const grp = boxItem(fb, `${name} (${list.length.toLocaleString()})`);
       for (const it of list.slice(0, 6)) {
-        const a = grp.createEl('a', { cls: 'lr-desk-fix', text: it.a ? `${it.t} — ${it.a}` : it.t, attr: { title: it.p + ' · ' + fmtSize(it.s) } });
-        a.addEventListener('click', () => p.openItem(it, false));
-        a.addEventListener('contextmenu', e => { e.preventDefault(); p.itemMenu(it).showAtMouseEvent(e); });
+        const l = grp.createDiv({ cls: 'lr-box-line lr-click', text: it.a ? `${it.t} — ${it.a}` : it.t, attr: { title: it.p + ' · ' + fmtSize(it.s) } });
+        l.addEventListener('click', () => p.openItem(it, false));
+        l.addEventListener('contextmenu', e => { e.preventDefault(); p.itemMenu(it).showAtMouseEvent(e); });
       }
-      if (list.length > 6) grp.createDiv({ cls: 'lr-desk-more', text: `${(list.length - 6).toLocaleString()} more — export for the full list` });
+      if (list.length > 6) grp.createDiv({ cls: 'lr-box-sub', text: `${(list.length - 6).toLocaleString()} more — export for the full list` });
     }
-    if (!any) fixBox.createDiv({ cls: 'lr-desk-item lr-desk-small', text: 'Nothing flagged.' });
-    if (fixes.unchecked) fixBox.createDiv({ cls: 'lr-desk-item lr-desk-small', text:
-      `${fixes.unchecked.toLocaleString()} PDFs not yet checked for a text layer. Build the text index (Text search → Whole library) to check them.` });
+    if (!any) boxItem(fb, '', 'Nothing flagged.');
+    if (fixes.unchecked) boxItem(fb, '', `${fixes.unchecked.toLocaleString()} PDFs not yet checked for a text layer. Build the text index (Text search → Whole library) to check them.`);
 
     if (seq !== this.seq) return;
+    // keep a request being typed when the desk redraws underneath it
+    const typing = this.reqInput && this.reqInput.isConnected && document.activeElement === this.reqInput ? this.reqInput.value : null;
     this.main.replaceChildren(...main.childNodes);
-    this.sideBody.replaceChildren(...side.childNodes);
+    this.side.replaceChildren(...side.childNodes);
+    this.reqInput = inp;
+    if (typing !== null) { inp.value = typing; inp.focus(); }
     this.contentEl.scrollTop = top;
   }
+}
+
+// ================================================================ project desk (CORE's ProjectDeskView, without tasks, deadlines or re-pacing)
+class ProjectDeskView extends ItemView {
+  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; this.path = null; this.renderSeq = 0; }
+  getViewType() { return VIEW_PROJECT; }
+  getDisplayText() { const f = this.file(); return f ? `Project: ${this.plugin.projectTitle(f)}` : 'Project desk'; }
+  getIcon() { return 'folder-open'; }
+  getState() { return { path: this.path }; }
+  async setState(s, r) { if (s && s.path) this.path = s.path; this.leaf.updateHeader && this.leaf.updateHeader(); await this.render(); return super.setState(s, r); }
+  file() { const f = this.app.vault.getAbstractFileByPath(this.path || ''); return f instanceof TFile ? f : null; }
+  async onOpen() {
+    const c = this.contentEl; c.empty(); c.addClass('lr-desk'); c.addClass('lr-aaa'); c.addClass('lr-projdesk');
+    topBar(this, c, '');
+    const page = c.createDiv({ cls: 'lr-page' });
+    const cols = page.createDiv({ cls: 'lr-cols' });
+    this.mainEl = cols.createDiv({ cls: 'lr-main' });
+    this.sideEl = cols.createDiv({ cls: 'lr-side' });
+    this.render();
+  }
+  async render() {
+    const seq = ++this.renderSeq;
+    if (!this.mainEl || !this.path) return;
+    try { await this.build(seq); }
+    catch (e) { this.plugin.log('project desk failed: ' + (e && e.stack || e)); this.mainEl.empty(); this.mainEl.createDiv({ cls: 'lr-note', text: 'This desk hit an error: ' + (e && e.message || e) }); }
+  }
+  async edit(fn) {
+    const f = this.file(); if (!f) return;
+    await this.app.vault.process(f, t => fn(t.replace(/\r\n/g, '\n')));
+    this.render();
+    this.plugin.refreshDesk();
+  }
+  linkClicks(el, f) {
+    el.addEventListener('click', e => { const l = e.target.closest && e.target.closest('a.internal-link'); if (!l) return; e.preventDefault(); this.app.workspace.openLinkText(l.getAttribute('data-href') || l.getAttribute('href'), f.path, 'tab'); });
+  }
+  listBox(side, text, name, placeholder) {
+    const box = sideBox(side, name);
+    const items = mdBullets(text, name);
+    if (!items.length) box.createDiv({ cls: 'lr-box-item lr-box-sub', text: 'None yet.' });
+    for (const it of items) {
+      const b = box.createDiv({ cls: 'lr-box-item lr-remind' });
+      const t = b.createDiv({ cls: 'lr-box-title' }); this.plugin.linkText(t, it.text);
+      const x = b.createEl('a', { cls: 'lr-remind-x', text: '×', attr: { title: 'Remove from the page' } });
+      x.onclick = () => this.edit(s => { const L = s.split('\n'); if (L[it.line] === it.raw) L.splice(it.line, 1); else new Notice('The page changed under the desk; try again.'); return L.join('\n'); });
+    }
+    const a = box.createDiv({ cls: 'lr-box-item lr-box-add' });
+    const i = a.createEl('input', { type: 'text', attr: { placeholder } });
+    i.onkeydown = e => { if (e.key !== 'Enter' || !i.value.trim()) return; const v = i.value.trim(); this.edit(s => mdAppendLine(s, name, '- ' + v)); };
+  }
+  async build(seq) {
+    const plugin = this.plugin, v = this.app.vault, f = this.file();
+    if (this.count) this.count.setText(plugin.catalog.length ? `${plugin.catalog.length.toLocaleString()} items` : '');
+    if (!f) { this.mainEl.empty(); this.sideEl.empty(); this.mainEl.createDiv({ cls: 'lr-note', text: `This project's page is gone: ${this.path}` }); return; }
+    const text = (await v.read(f)).replace(/\r\n/g, '\n');
+    const fm = (this.app.metadataCache.getFileCache(f) || {}).frontmatter || {};
+    const title = String(fm.title || f.basename), status = String(fm.status || 'active');
+    const folder = plugin.projectFolder(f);
+    const stats = plugin.projectStats({ file: f });
+
+    const main = createDiv();
+    const back = main.createEl('a', { cls: 'lr-grey-link', text: '← Reference desk' }); back.onclick = () => plugin.openDesk();
+    const head = main.createDiv({ cls: 'lr-sub-head' });
+    head.createSpan({ cls: 'lr-sub-title', text: title });
+    head.createSpan({ cls: 'lr-entry-by', text: ' project' + (status !== 'active' ? ', ' + status : '') });
+    main.createDiv({ cls: 'lr-entry-d', text: folder ? `${plural(stats.books, 'book')} · ${plural(stats.notes, 'source note')} · changed ${agoText(stats.changed)} · ${folder.path}` : 'A lone page in the projects folder: make desk gives it a folder of its own.' });
+    yellowLinks(main, [['edit page', () => plugin.openFile(f, 'tab')], ...(folder ? [['folder', () => plugin.reveal(folder)]] : [['make desk', () => plugin.makeProjectDesk(f)]]),
+      [status === 'done' ? 'reopen' : 'mark done', async () => { await this.app.fileManager.processFrontMatter(f, x => { x.status = status === 'done' ? 'active' : 'done'; }); setTimeout(() => { this.render(); plugin.refreshDesk(); }, 300); }]]);
+
+    const aim = mdSectionBody(text, 'Aim');
+    main.createDiv({ cls: 'lr-section-h', text: 'Aim' });
+    if (aim) {
+      const el = main.createDiv({ cls: 'lr-sub-page' });
+      await MarkdownRenderer.render(this.app, aim, el, f.path, this); this.linkClicks(el, f);
+    } else main.createDiv({ cls: 'lr-box-sub', text: 'No aim written yet: add it under "## Aim" on the page (edit page).' });
+
+    // the rest of the page: notes and anything else written there
+    const L = text.replace(/^---\n[\s\S]*?\n---\n?/, '').split('\n');
+    for (const name of ['Aim', 'Key questions', 'Key ideas', 'Working files']) { const s = mdSection(L, name); if (s) L.splice(s.from, s.to - s.from); }
+    const rest = L.filter(l => !/^#\s/.test(l) && !/^##\s+Notes\s*$/i.test(l)).join('\n').trim();
+    if (rest) {
+      main.createDiv({ cls: 'lr-section-h', text: 'Notes' });
+      const el = main.createDiv({ cls: 'lr-sub-page' });
+      await MarkdownRenderer.render(this.app, rest, el, f.path, this); this.linkClicks(el, f);
+    }
+
+    // ---- sidebar: key questions and ideas, then the working files
+    const side = createDiv();
+    this.listBox(side, text, 'Key questions', 'Add a question, Enter');
+    this.listBox(side, text, 'Key ideas', 'Add an idea, Enter');
+    const here = [];
+    if (folder) obsidian.Vault.recurseChildren(folder, x => { if (x instanceof TFile && x !== f) here.push(x); });
+    const linked = Object.keys((this.app.metadataCache.resolvedLinks || {})[f.path] || {}).map(p => v.getAbstractFileByPath(p)).filter(x => x instanceof TFile && x !== f && !here.includes(x));
+    const pdfOfNote = new Map(here.filter(x => x.extension === 'md').map(x => [x, plugin.pdfOf(x)]).filter(([, p]) => p));
+    const covered = new Set([...pdfOfNote.values()].map(p => p.path));
+    const waiting = here.filter(x => x.extension.toLowerCase() === 'pdf' && !covered.has(x.path));
+    const shown = here.filter(x => !covered.has(x.path));
+    const wb = sideBox(side, `Working files · ${shown.length + linked.length}`);
+    if (!shown.length && !linked.length) wb.createDiv({ cls: 'lr-box-item lr-box-sub', text: 'Nothing yet. Move books here from the library (right-click a book → Move to a project), start a note, or link a file from elsewhere in the vault.' });
+    const openAny = x => { const it = plugin.byPath.get(x.path); return it ? plugin.openItem(it, false) : plugin.openFile(x, 'tab'); };
+    for (const x of shown.sort((a, b) => (pdfOfNote.has(b) - pdfOfNote.has(a)) || a.basename.localeCompare(b.basename))) {
+      const sub = x.parent !== folder ? x.parent.path.slice(folder.path.length + 1) + ' · ' : '';
+      if (pdfOfNote.has(x)) {
+        const mk = plugin.marksOf(pdfOfNote.get(x).path);
+        boxItem(wb, x.basename, `${sub}source · opens beside its PDF${mk ? ' · ' + plural(mk, 'mark') : ''} · ${agoText(x.stat.mtime)}`, () => plugin.annotate(x));
+      } else boxItem(wb, x.basename, `${sub}${x.extension}${waiting.includes(x) ? ' · no source note yet' : ''} · ${agoText(x.stat.mtime)}`, () => openAny(x));
+    }
+    for (const x of linked) boxItem(wb, x.basename, `linked · ${x.parent.path || '/'}`, () => plugin.pdfOf(x) ? plugin.annotate(x) : openAny(x));
+    const lr = wb.createDiv({ cls: 'lr-box-item lr-box-links' });
+    if (folder) lr.createEl('a', { cls: waiting.length ? 'lr-add-src' : '', text: `+ add sources${waiting.length ? ' (' + waiting.length + ' PDFs waiting)' : ''}` }).onclick = async () => {
+      const n = await plugin.addProjectSources(f);
+      new Notice(n ? `${n} source note${n === 1 ? '' : 's'} made, each beside its PDF.` : 'Every PDF in the project folder already has a source note.');
+      setTimeout(() => this.render(), 600);
+    };
+    if (folder) lr.createEl('a', { text: '+ new note' }).onclick = async () => {
+      const name = await ask(this.app, 'New note', `A note in ${folder.name}: its name?`, '');
+      if (!name) return;
+      const fp = plugin.uniquePath(folder.path, cleanName(name), '.md');
+      const nf = await v.create(fp, `# ${name}\n\n`); plugin.openFile(nf, 'tab');
+    };
+    lr.createEl('a', { text: '+ link a file' }).onclick = () => new FileSuggest(this.app, x => this.edit(s => mdAppendLine(s, 'Working files', `- [[${this.app.metadataCache.fileToLinktext(x, f.path)}]]`))).open();
+
+    if (seq !== this.renderSeq) return;
+    this.mainEl.empty(); this.mainEl.appendChild(main);
+    this.sideEl.empty(); this.sideEl.appendChild(side);
+    this.leaf.updateHeader && this.leaf.updateHeader();
+  }
+}
+
+// ================================================================ backup (from CORE)
+/*
+ * The backup link: the library -> its copy (Settings: Backup folder), kept in step without re-uploading.
+ * The last backup's state is a manifest in this plugin's folder (backup-manifest.json): each file's path, size,
+ * modified time and SHA-1. A backup scans the vault (hashing only files whose size or time changed since) and compares:
+ *   a path that has gone whose content now sits at a new path, or that Obsidian saw renamed, is a move;
+ *   a folder whose files all moved together is one folder move; the rest are new, changed or deleted files.
+ * These are replayed in the copy, so Google Drive sees renames and moves rather than deletions and fresh uploads.
+ * Files in the copy that no backup put there are never touched.
+ * A folder that can't be read stops the backup: an unreadable folder is never taken for a deleted one.
+ */
+const bkSeg = p => p.split('/');
+const bkBase = p => p.slice(p.lastIndexOf('/') + 1);
+const bkParent = p => p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+const bkUnder = (p, dir) => p === dir || p.startsWith(dir + '/');
+const bkSwap = (p, from, to) => p === from ? to : p.startsWith(from + '/') ? to + p.slice(from.length) : p;
+const bkAbs = (root, p) => path.join(root, ...bkSeg(p));
+async function bkExists(x) { try { await fsp.lstat(x); return true; } catch (_) { return false; } }
+
+/** Every file (path -> size, mtime) and folder under root; paths use "/". */
+async function bkScan(root, onDir) {
+  const files = new Map(), dirs = new Set();
+  const walk = async rel => {
+    let ents;
+    try { ents = await fsp.readdir(rel ? bkAbs(root, rel) : root, { withFileTypes: true }); }
+    catch (e) { throw new Error(`can't read the folder ${rel || root}: ${e.message}`); }
+    for (const d of ents) {
+      const r = rel ? rel + '/' + d.name : d.name;
+      if (d.isDirectory()) { dirs.add(r); await walk(r); }
+      else if (d.isFile()) {
+        const st = await fsp.stat(bkAbs(root, r));
+        files.set(r, { size: st.size, mtime: Math.round(st.mtimeMs) });
+      }
+    }
+    if (onDir) onDir(files.size);
+  };
+  await walk('');
+  return { files, dirs };
+}
+
+function bkHash(abs) {
+  const crypto = require('crypto');
+  return new Promise((res, rej) => {
+    const h = crypto.createHash('sha1');
+    fs.createReadStream(abs).on('error', rej).on('data', d => h.update(d)).on('end', () => res(h.digest('hex')));
+  });
+}
+/** Hash what changed since the manifest; reuse the rest. A file that can't be read is marked, not hashed. */
+async function bkHashAll(root, files, old, onProgress) {
+  const todo = [];
+  for (const [p, f] of files) { const o = old[p]; if (o && o.size === f.size && o.mtime === f.mtime && o.hash && o.hash.length === 40) f.hash = o.hash; else todo.push(p); }
+  const total = todo.reduce((s, p) => s + files.get(p).size, 0);
+  let i = 0, done = 0, bytes = 0, last = 0;
+  const worker = async () => {
+    while (i < todo.length) {
+      const p = todo[i++], f = files.get(p);
+      try { f.hash = await bkHash(bkAbs(root, p)); } catch (e) { f.unreadable = e.message; }
+      bytes += f.size; done++;
+      if (onProgress && Date.now() - last > 250) { last = Date.now(); onProgress(done, todo.length, bytes, total); }
+    }
+  };
+  await Promise.all([0, 1, 2, 3].map(worker));
+  return todo.length;
+}
+
+function bkEmptyPlan() { return { folderMoves: [], moves: [], adds: [], updates: [], deletes: [], mkdirs: [], rmdirs: [], skipped: [] }; }
+
+/** First backup over a copy made by hand: compare by size only; copy what's missing or differs; move and delete nothing. */
+async function bkBaseline(T, scan) {
+  const plan = bkEmptyPlan();
+  plan.baseline = true;
+  for (const [p, f] of scan.files) {
+    if (f.unreadable) { plan.skipped.push(p); continue; }
+    let st = null; try { st = await fsp.stat(bkAbs(T, p)); } catch (_) { /* not there */ }
+    if (!st) plan.adds.push(p); else if (st.size !== f.size) plan.updates.push(p);
+  }
+  for (const d of scan.dirs) if (!(await bkExists(bkAbs(T, d)))) plan.mkdirs.push(d);
+  plan.mkdirs.sort();
+  return plan;
+}
+
+/** Compare the manifest with the vault now; journal = renames Obsidian saw since the last backup, oldest first. */
+function bkPlan(man, scan, journal) {
+  const old = man.files, cur = scan.files, plan = bkEmptyPlan();
+  const gone = new Set(Object.keys(old).filter(p => !cur.has(p)));
+  const fresh = new Set();
+  for (const [p, f] of cur) {
+    if (f.unreadable) { if (!old[p]) plan.skipped.push(p); continue; }
+    if (!old[p]) fresh.add(p); else if (old[p].hash !== f.hash) plan.updates.push(p);
+  }
+  let moves = [];
+  const pair = (g, f, how) => { moves.push({ from: g, to: f, orig: g, changed: old[g].hash !== cur.get(f).hash, how }); gone.delete(g); fresh.delete(f); };
+  // 1. renames Obsidian saw (these also catch a file renamed and then edited)
+  for (const g of [...gone].sort()) {
+    let d = g; for (const e of journal || []) d = bkSwap(d, e.from, e.to);
+    if (d !== g && fresh.has(d)) pair(g, d, 'obsidian');
+  }
+  // 2. the same content at a new path (moves made in Explorer, scripts, anywhere)
+  const byHash = new Map();
+  for (const f of fresh) { const h = cur.get(f).hash; if (!byHash.has(h)) byHash.set(h, []); byHash.get(h).push(f); }
+  for (const g of [...gone].sort()) {
+    const c = (byHash.get(old[g].hash) || []).filter(f => fresh.has(f));
+    if (c.length) pair(g, c.find(f => bkBase(f) === bkBase(g)) || c[0], 'content');
+  }
+  plan.adds = [...fresh].sort();
+  let dels = [...gone].sort();
+  // 3. whole folders that moved together become one folder move, outermost first
+  const vfiles = new Set(Object.keys(old));
+  let vdirs = new Set(man.dirs || []);
+  for (;;) {
+    const groups = new Map();
+    for (const m of moves) {
+      const a = bkSeg(m.from), b = bkSeg(m.to);
+      let k = 0;
+      while (k < a.length - 1 && k < b.length - 1 && a[a.length - 1 - k] === b[b.length - 1 - k]) k++;
+      if (!k) continue;
+      const from = a.slice(0, a.length - k).join('/'), to = b.slice(0, b.length - k).join('/');
+      groups.set(from + '\n' + to, { from, to });
+    }
+    const delSet = new Set(dels), byFrom = new Map(moves.map(m => [m.from, m]));
+    const ok = g => {
+      if (bkUnder(g.to, g.from) || bkUnder(g.from, g.to) || !vdirs.has(g.from) || vdirs.has(g.to)) return false;
+      for (const p of vfiles) {
+        if (bkUnder(p, g.to)) return false;
+        if (bkUnder(p, g.from) && !delSet.has(p) && !(byFrom.has(p) && bkUnder(byFrom.get(p).to, g.to))) return false;
+      }
+      return true;
+    };
+    const g = [...groups.values()].sort((x, y) => bkSeg(x.from).length - bkSeg(y.from).length || x.from.localeCompare(y.from)).find(ok);
+    if (!g) break;
+    g.files = [...vfiles].filter(p => bkUnder(p, g.from));
+    plan.folderMoves.push(g);
+    const sw = p => bkSwap(p, g.from, g.to);
+    for (const p of g.files) { vfiles.delete(p); vfiles.add(sw(p)); }
+    vdirs = new Set([...vdirs].map(sw));
+    for (let d = bkParent(g.to); d; d = bkParent(d)) vdirs.add(d);
+    dels = dels.map(sw);
+    const rest = [];
+    for (const m of moves) { m.from = sw(m.from); if (m.from !== m.to) rest.push(m); else if (m.changed) plan.updates.push(m.to); }
+    moves = rest;
+  }
+  plan.moves = moves; plan.deletes = dels;
+  plan.mkdirs = [...scan.dirs].filter(d => !vdirs.has(d)).sort();
+  plan.rmdirs = [...vdirs].filter(d => !scan.dirs.has(d)).sort((a, b) => bkSeg(b).length - bkSeg(a).length || a.localeCompare(b));
+  return plan;
+}
+
+async function bkCopy(S, T, p) {
+  const a = bkAbs(S, p), b = bkAbs(T, p);
+  await fsp.mkdir(path.dirname(b), { recursive: true });
+  await fsp.copyFile(a, b);
+  try { const st = await fsp.stat(a); await fsp.utimes(b, st.atime, st.mtime); } catch (_) { /* times are a nicety */ }
+}
+/** Rename a to b; a change of letter case alone goes through a temporary name (Windows ignores case). */
+async function bkRename(a, b) {
+  if (a !== b && a.toLowerCase() === b.toLowerCase()) { const tmp = b + '.lr-rename-' + Date.now(); await fsp.rename(a, tmp); await fsp.rename(tmp, b); }
+  else await fsp.rename(a, b);
+}
+/** Move a folder to b in one rename; if b is already there, merge into it. */
+async function bkMoveTree(a, b) {
+  if (a.toLowerCase() === b.toLowerCase() || !(await bkExists(b))) { await fsp.mkdir(path.dirname(b), { recursive: true }); return bkRename(a, b); }
+  if (!(await fsp.stat(a)).isDirectory()) return fsp.rename(a, b);
+  for (const e of await fsp.readdir(a)) await bkMoveTree(path.join(a, e), path.join(b, e));
+  await fsp.rmdir(a);
+}
+
+/** Carry out a plan in the copy T. Returns the new manifest's files and anything that went wrong;
+ *  whatever failed is recorded so that the next backup tries it again. */
+async function bkRun(S, T, plan, scan, old, tick) {
+  const files = {}, problems = [];
+  for (const [p, f] of scan.files) {
+    if (f.unreadable) { if (old[p]) files[p] = old[p]; continue; }
+    files[p] = { size: f.size, mtime: f.mtime, hash: f.hash };
+  }
+  const orphan = () => ({ size: -1, mtime: 0, hash: 'orphan' });     // left in the copy: the next backup deletes it
+  const stale = p => { if (files[p]) files[p] = Object.assign({}, files[p], { hash: 'stale' }); else files[p] = orphan(); };
+  const fail = (what, e) => problems.push(`${what}: ${e && e.message || e}`);
+  const total = plan.folderMoves.length + plan.moves.length + plan.deletes.length + plan.updates.length + plan.adds.length;
+  let done = 0; const step = () => { done++; if (tick) tick(done, total); };
+  for (const g of plan.folderMoves) {
+    try { await bkMoveTree(bkAbs(T, g.from), bkAbs(T, g.to)); }
+    catch (e) { fail(`moving the folder ${g.from} → ${g.to}`, e); for (const p of g.files) if (await bkExists(bkAbs(T, p))) stale(p); }
+    step();
+  }
+  for (const m of plan.moves) {
+    try {
+      if (await bkExists(bkAbs(T, m.from))) {
+        await fsp.mkdir(path.dirname(bkAbs(T, m.to)), { recursive: true });
+        await bkRename(bkAbs(T, m.from), bkAbs(T, m.to));
+        if (m.changed) await bkCopy(S, T, m.to);
+      } else { await bkCopy(S, T, m.to); m.copied = true; }
+    } catch (e) { fail(`moving ${m.from} → ${m.to}`, e); delete files[m.to]; if (await bkExists(bkAbs(T, m.from))) files[m.from] = orphan(); }
+    step();
+  }
+  for (const p of plan.deletes) {
+    try { await fsp.unlink(bkAbs(T, p)); } catch (e) { if (e.code !== 'ENOENT') { fail(`deleting ${p}`, e); files[p] = orphan(); } }
+    step();
+  }
+  for (const p of plan.updates) { try { await bkCopy(S, T, p); } catch (e) { fail(`copying ${p}`, e); stale(p); } step(); }
+  for (const p of plan.adds) { try { await bkCopy(S, T, p); } catch (e) { fail(`copying ${p}`, e); delete files[p]; } step(); }
+  for (const d of plan.mkdirs) { try { await fsp.mkdir(bkAbs(T, d), { recursive: true }); } catch (e) { fail(`making the folder ${d}`, e); } }
+  for (const d of plan.rmdirs) { try { await fsp.rmdir(bkAbs(T, d)); } catch (e) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(e.code)) fail(`removing the empty folder ${d}`, e); } }
+  return { files, problems };
+}
+
+const bkPad = n => String(n).padStart(2, '0');
+const bkWhen = t => { const d = new Date(t); return `${d.getFullYear()}-${bkPad(d.getMonth() + 1)}-${bkPad(d.getDate())} ${bkPad(d.getHours())}:${bkPad(d.getMinutes())}`; };
+const bkStamp = t => bkWhen(t).replace(':', '');
+function bkVerb(e) {
+  const v = bkParent(e.from) === bkParent(e.to) ? 'renamed' : bkBase(e.from) === bkBase(e.to) ? 'moved' : 'moved and renamed';
+  return v + (e.folder ? ' folder' : '');
+}
+function bkSummary(plan) {
+  const c = [[plan.folderMoves.length, 'folder moved', 'folders moved'], [plan.moves.length, 'file moved or renamed', 'files moved or renamed'],
+    [plan.adds.length, 'new file', 'new files'], [plan.updates.length, 'changed file', 'changed files'], [plan.deletes.length, 'deleted file', 'deleted files']];
+  const s = c.filter(x => x[0]).map(x => `${x[0]} ${x[0] === 1 ? x[1] : x[2]}`);
+  return s.length ? s.join(', ') : 'nothing had changed';
+}
+/** The section a backup adds to the running backup log. */
+function bkReport(plan, res, T, t0, t1) {
+  const secs = Math.round((t1 - t0) / 1000), L = [`\n## Backup ${bkWhen(t0)}\n`];
+  if (plan.baseline) L.push(`First backup to \`${T}\` (${secs} s). The copy was compared with the library by file size: files missing from it or of a different size were copied; nothing in it was moved or deleted. From now on, renames and moves are carried over as renames and moves.\n`);
+  else L.push(`To \`${T}\` in ${secs} s: ${bkSummary(plan)}.\n`);
+  const list = (title, rows) => {
+    if (!rows.length) return;
+    L.push(`**${title}** (${rows.length})`);
+    rows.slice(0, 300).forEach(r => L.push('- ' + r));
+    if (rows.length > 300) L.push(`- …and ${rows.length - 300} more`);
+    L.push('');
+  };
+  const q = p => '`' + p + '`';
+  list('Folders moved or renamed', plan.folderMoves.map(g => `${q(g.from)} → ${q(g.to)}`));
+  list('Files moved or renamed', plan.moves.map(m => `${q(m.orig)} → ${q(m.to)}${m.how === 'obsidian' ? ' (renamed in Obsidian)' : ''}${m.changed ? ', edited too' : ''}${m.copied ? ', copied fresh because the old copy was not where expected' : ''}`));
+  list(plan.baseline ? 'Copied' : 'New', plan.adds.map(q));
+  list(plan.baseline ? 'Copied over a different-sized copy' : 'Changed', plan.updates.map(q));
+  list('Deleted from the copy', plan.deletes.map(q));
+  list('Emptied folders removed from the copy', plan.rmdirs.map(q));
+  list('Skipped because they could not be read (tried again next time)', plan.skipped.map(q));
+  list('Problems (tried again next time)', res.problems);
+  return L.join('\n') + '\n';
+}
+/** Ask before a backup that would delete an unusual number of files from the copy. */
+function bkConfirm(app, title, paths) {
+  return new Promise(res => {
+    const m = new Modal(app); let answered = false;
+    m.titleEl.setText(title);
+    m.contentEl.createEl('p', { text: 'That is more than usual. These files were in the library at the last backup and are not in it now, and their contents are nowhere else in it. If the library looks right to you, go ahead.' });
+    const ul = m.contentEl.createEl('ul');
+    paths.slice(0, 30).forEach(p => ul.createEl('li', { text: p }));
+    if (paths.length > 30) ul.createEl('li', { text: `…and ${paths.length - 30} more` });
+    const row = m.contentEl.createDiv({ cls: 'modal-button-container' });
+    row.createEl('button', { text: 'Back up and delete them', cls: 'mod-warning' }).onclick = () => { answered = true; m.close(); res(true); };
+    row.createEl('button', { text: 'Cancel' }).onclick = () => m.close();
+    m.onClose = () => { if (!answered) res(false); };
+    m.open();
+  });
 }
 
 // ================================================================ settings
@@ -1392,34 +1648,31 @@ class LibrarySettingTab extends PluginSettingTab {
     const { containerEl } = this, p = this.plugin;
     const style = () => p.applyStyle();
     const lists = () => p.refreshLists();
+    const folders = obsidian.debounce(() => { p.buildCatalog(); p.rebuildNotes(); }, 800, true);
     containerEl.empty();
 
-    containerEl.createEl('h3', { text: 'Library' });
-    new Setting(containerEl).setName('Notes folder')
-      .setDesc(`Where '<book>.notes.md' files live, mirroring the library's folders. Empty uses LIBRARY_NOTES or the 'Notes' folder beside the vault. Now: ${p.notesRoot()}`)
-      .addText(t => t.setPlaceholder(p.defaultNotesRoot()).setValue(p.settings.notesFolder).onChange(async v => {
-        p.settings.notesFolder = v.trim(); await p.saveState(); p.refreshNoted();
-      }));
+    containerEl.createEl('h3', { text: 'Library and notes' });
+    this.text(containerEl, 'Notes folder', 'Vault folder for the source notes, mirroring the library\'s folders (a book in a project folder gets its note beside it instead). It is left out of the catalogue.', 'notesFolder', folders);
     new Setting(containerEl).setName('Folders left out of the library')
-      .setDesc('Vault folders that are not books, one per line.')
+      .setDesc('Vault folders that are not books, one per line. The notes, scripts and backup-log folders are left out on their own; keep the projects folder out of this list, so books moved into a project stay in the catalogue.')
       .addTextArea(t => t.setValue(p.settings.excludeFolders).onChange(async v => {
         p.settings.excludeFolders = v; await p.saveState(); p.buildCatalog();
       }));
     this.num(containerEl, 'Rows shown', 'Search, Pinned, Recent and Noted show at most this many (Folders shows everything).', 'listCap', 10, 100000, lists);
     this.num(containerEl, 'Books kept in Recent', 'Older ones drop off the list.', 'recentMax', 10, 5000);
     this.num(containerEl, 'Recent books under an empty search', '0 shows nothing until you type.', 'recentOnEmpty', 0, 1000, lists);
-    new Setting(containerEl).setName('Open the panels on start')
-      .setDesc('Put Library in the left sidebar and Book notes in the right if they were closed.')
+    new Setting(containerEl).setName('Open the Library panel on start')
+      .setDesc('Put Library in the left sidebar if it was closed.')
       .addToggle(t => t.setValue(p.settings.openPanelsOnStart).onChange(async v => { p.settings.openPanelsOnStart = v; await p.saveState(); }));
+    const legacy = new Setting(containerEl).setName('Old notes folder')
+      .setDesc('Where version 0.2 kept \'<book>.notes.md\' files, outside the vault. "Convert" makes a source note in the vault for each one whose book is in the library and has no source note yet; the old files are only read, never changed or deleted.');
+    legacy.addText(t => t.setPlaceholder('D:\\Books\\Notes').setValue(p.settings.legacyNotesFolder).onChange(async v => { p.settings.legacyNotesFolder = v.trim(); await p.saveState(); }));
+    legacy.addButton(b => b.setButtonText('Convert').onClick(() => p.convertOldNotes()));
 
-    containerEl.createEl('h3', { text: 'Notes' });
-    this.num(containerEl, 'Autosave delay (ms)', 'Save this long after typing stops.', 'autosaveMs', 200, 60000);
-    this.text(containerEl, 'Page reference (Alt+G)', 'Inserted text; {page} becomes the current page. With no page known, only the part before {page} is inserted.', 'pageRef');
-    new Setting(containerEl).setName('Monospace notes')
-      .setDesc('Same as the Aa button or Alt+M in the notes pane.')
-      .addToggle(t => t.setValue(p.settings.mono).onChange(async v => {
-        p.settings.mono = v; await p.saveState(); p.notesView()?.toggleMono(v);
-      }));
+    containerEl.createEl('h3', { text: 'Projects, scripts and Claude' });
+    this.text(containerEl, 'Projects folder', 'Vault folder of projects: each project is a folder here with its desk page, _<Title>Desk.md.', 'projectsFolder', folders);
+    this.text(containerEl, 'Scripts folder', 'Desk scripts are the .js files in "<this folder>/Desk Scripts" (the Scripts ▾ menu). It is left out of the catalogue.', 'scriptsFolder', folders);
+    this.text(containerEl, 'Claude project id', 'The Reading Room\'s own project in Claude, opened by Tweak: its id or its claude.ai/project/… address.', 'claudeProjectId');
 
     containerEl.createEl('h3', { text: 'Text search' });
     this.num(containerEl, 'Result cap', 'Hits listed; the rest are counted as "N more".', 'searchCap', 1, 100000);
@@ -1446,19 +1699,22 @@ class LibrarySettingTab extends PluginSettingTab {
     this.text(containerEl, 'Fixes file', 'Vault path that "Export fixes" writes (replaced on each export). It is left out of the catalogue.', 'fixesFile', () => { p.buildCatalog(); });
     this.num(containerEl, 'Too large above (MB)', 'Books bigger than this are listed as needing a fix.', 'largeMB', 1, 100000, () => p.refreshDesk());
 
+    containerEl.createEl('h3', { text: 'Backup' });
+    this.text(containerEl, 'Backup folder', 'The backup link keeps a copy of the whole library here, carrying renames and moves over as renames and moves. It must be outside the vault.', 'backupTarget');
+    this.text(containerEl, 'Backup log folder', 'Vault folder for the running log of renames and moves; each backup adds what it did and starts a new log. It is left out of the catalogue.', 'backupLogFolder', folders);
+    new Setting(containerEl).setName('Back up now')
+      .setDesc(p.settings.lastBackup ? `Last backup ${bkWhen(p.settings.lastBackup)}.` : 'Not backed up yet. The first backup reads every file in the vault, so it is long.')
+      .addButton(b => b.setButtonText('Back up').onClick(() => p.backup()));
+
     containerEl.createEl('h3', { text: 'Web reference' });
     this.text(containerEl, 'Web reference address', 'A web page the "Open Rogetta" command (Alt+R) shows in the right sidebar. Rogetta by default; any dictionary, thesaurus or translation page works. An open web tab at this address is reused.', 'rogettaUrl');
 
-    containerEl.createEl('h3', { text: 'Appearance' });
-    containerEl.createEl('p', { cls: 'setting-item-description', text: 'Fonts take any CSS font list, e.g. "Gowun Dodum", Georgia, serif. Reset (↺) returns a setting to its default; colours reset to follow the Obsidian theme.' });
-    this.text(containerEl, 'Book title font', 'Titles in the library list, notes header and search groups.', 'titleFont', style);
+    containerEl.createEl('h3', { text: 'Appearance of the side panels' });
+    containerEl.createEl('p', { cls: 'setting-item-description', text: 'The Library and Text search panels. The desks keep CORE\'s fixed white look in every theme. Fonts take any CSS font list, e.g. "Gowun Dodum", Georgia, serif. Reset (↺) returns a setting to its default; colours reset to follow the Obsidian theme.' });
+    this.text(containerEl, 'Book title font', 'Titles in the library list and search groups.', 'titleFont', style);
     this.text(containerEl, 'Interface font', 'Authors, folders, buttons and counts. Empty = Obsidian\'s interface font.', 'uiFont', style);
-    this.text(containerEl, 'Notes font', 'The notes editor in serif mode.', 'notesFont', style);
-    this.text(containerEl, 'Notes monospace font', 'The notes editor in monospace mode. Empty = Obsidian\'s monospace font.', 'monoFont', style);
     this.num(containerEl, 'Book title size (px)', '', 'titleSize', 8, 40, style);
     this.num(containerEl, 'Details size (px)', 'Author, year, folder and size under each title.', 'metaSize', 8, 30, style);
-    this.num(containerEl, 'Notes text size (px)', '', 'notesSize', 8, 40, style);
-    this.num(containerEl, 'Notes line height', 'e.g. 1.55', 'notesLineHeight', 1, 3, style);
     new Setting(containerEl).setName('Row spacing')
       .addDropdown(d => d.addOptions({ compact: 'Compact', normal: 'Normal', roomy: 'Roomy' }).setValue(p.settings.rowSpacing).onChange(async v => {
         p.settings.rowSpacing = v; await p.saveState(); style();
@@ -1466,10 +1722,9 @@ class LibrarySettingTab extends PluginSettingTab {
     this.color(containerEl, 'Accent colour', 'Selected row, active tab, ✎ marks, page numbers.', 'accentColor');
     this.color(containerEl, 'Pin colour', 'The ★ on pinned books.', 'pinColor');
     this.color(containerEl, 'Search highlight', 'Behind the matched words in text search.', 'hitColor');
-    this.color(containerEl, 'Notes background', 'Paper colour of the notes editor.', 'notesBackground');
     new Setting(containerEl).setName('Reset all appearance settings')
       .addButton(b => b.setButtonText('Reset').onClick(async () => {
-        for (const k of ['titleFont', 'uiFont', 'notesFont', 'monoFont', 'titleSize', 'metaSize', 'notesSize', 'notesLineHeight', 'rowSpacing', 'accentColor', 'pinColor', 'hitColor', 'notesBackground'])
+        for (const k of ['titleFont', 'uiFont', 'titleSize', 'metaSize', 'rowSpacing', 'accentColor', 'pinColor', 'hitColor'])
           p.settings[k] = DEFAULT_SETTINGS[k];
         await p.saveState(); style(); this.display();
       }));
@@ -1480,24 +1735,35 @@ class LibrarySettingTab extends PluginSettingTab {
 module.exports = class LibraryReader extends Plugin {
   async onload() {
     const data = (await this.loadData()) || {};
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, data.settings || {});
+    const raw = data.settings || {};
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, raw);
+    if (raw.notesFormat !== 'core') {   // from 0.2: notes were '<book>.notes.md' outside the vault
+      this.settings.legacyNotesFolder = raw.legacyNotesFolder || raw.notesFolder || process.env.LIBRARY_NOTES || path.join(path.dirname(this.libRoot()), 'Notes');
+      this.settings.notesFolder = DEFAULT_SETTINGS.notesFolder;
+      this.settings.notesFormat = 'core';
+      for (const k of OLD_NOTE_SETTINGS) delete this.settings[k];
+    }
     this.pins = data.pins || {};             // path -> added (ms)
     this.recent = data.recent || [];         // [[path, opened ms], ...] newest first
     this.ui = data.ui || {};
     this.currentBook = data.currentBook || null;
     this.descCache = data.descCache || {};   // path -> { s, m, d } descriptions read from PDF metadata
     this.catalog = []; this.byPath = new Map(); this._tree = null; this.scannedAt = null;
+    this.noteIndex = new Map();              // book path -> its source note (TFile)
+    this.noteInfo = new Map();               // note path -> { mtime, marks, last }
     this.noted = []; this.notedSet = new Set();
+    this.scanSeq = 0;
     this.readerLeaf = null;
+    this.annotPair = null;                   // { pdfLeaf, noteLeaf, note }: the book and its note side by side
+    if (raw.notesFormat !== 'core') this.saveState();
 
-    this.notes = new NotesStore(this);
     this.textIndex = new TextIndex(this);
     this.applyStyle();
 
     this.registerView(VIEW_LIBRARY, leaf => new LibraryView(leaf, this));
-    this.registerView(VIEW_NOTES, leaf => new NotesView(leaf, this));
     this.registerView(VIEW_SEARCH, leaf => new TextSearchView(leaf, this));
     this.registerView(VIEW_DESK, leaf => new ReferenceDeskView(leaf, this));
+    this.registerView(VIEW_PROJECT, leaf => new ProjectDeskView(leaf, this));
     this.addSettingTab(new LibrarySettingTab(this.app, this));
     this.addRibbonIcon('library', 'Library', () => this.focusLibrary());
     this.addRibbonIcon('book-open-text', 'Reference desk', () => this.openDesk());
@@ -1506,57 +1772,81 @@ module.exports = class LibraryReader extends Plugin {
     this.addCommand({ id: 'open-requests', name: 'Open the book requests list', callback: () => this.openRequests() });
 
     this.addCommand({ id: 'focus-library', name: 'Focus the library search', hotkeys: [{ modifiers: ['Alt'], key: 'l' }], callback: () => this.focusLibrary() });
-    this.addCommand({ id: 'toggle-notes', name: 'Swap between the book and its notes', hotkeys: [{ modifiers: ['Alt'], key: 'n' }], callback: () => this.toggleNotes() });
+    this.addCommand({ id: 'toggle-notes', name: 'Open the book\'s note beside it, or go back to the book', hotkeys: [{ modifiers: ['Alt'], key: 'n' }], callback: () => this.toggleNotes() });
+    this.addCommand({ id: 'annotate-side-by-side', name: 'Annotate side by side (PDF left, note right)', checkCallback: chk => { const f = this.app.workspace.getActiveFile(); if (!f || !this.pdfOf(f)) return false; if (!chk) this.annotate(f); return true; } });
+    this.addCommand({ id: 'insert-pdf-page', name: 'Insert the PDF\'s current page', hotkeys: [{ modifiers: ['Alt'], key: 'g' }],
+      editorCallback: (ed, view) => { const p = this.pageFor(view && view.file); if (!p) return new Notice('No PDF open beside this note.'); ed.replaceSelection(`(p. ${p}) `); } });
     this.addCommand({ id: 'text-search', name: 'Text search in this book or the library', hotkeys: [{ modifiers: ['Alt'], key: 'f' }], callback: () => this.openTextSearch() });
     this.addCommand({ id: 'open-rogetta', name: 'Open Rogetta (web reference)', hotkeys: [{ modifiers: ['Alt'], key: 'r' }], callback: () => this.toggleRogetta() });
     this.addCommand({ id: 'toggle-pin', name: 'Pin or unpin the current book', callback: () => this.togglePin(this.currentItem()) });
     this.addCommand({ id: 'open-external', name: 'Open the current book in the default program', callback: () => this.currentBook && this.openExternal(this.currentBook) });
-    this.addCommand({ id: 'rescan', name: 'Rescan the library', callback: () => { this.buildCatalog(); this.refreshNoted(); } });
+    this.addCommand({ id: 'rescan', name: 'Rescan the library', callback: () => { this.buildCatalog(); this.rebuildNotes(); } });
     this.addCommand({ id: 'build-index', name: 'Build or resume the library text index', callback: () => this.textIndex.build() });
     this.addCommand({ id: 'pause-index', name: 'Pause the library text index build', callback: () => this.textIndex.stop() });
+    this.addCommand({ id: 'new-project', name: 'Start a new project', callback: () => this.newProject() });
+    this.addCommand({ id: 'move-to-project', name: 'Move the current book into a project', callback: () => { const it = this.currentItem(); if (it) this.moveToProject(it); else new Notice('Open a book first.'); } });
+    this.addCommand({ id: 'backup', name: 'Back up the library', callback: () => this.backup() });
+    this.addCommand({ id: 'ask-claude', name: 'Ask Claude from the desk', callback: async () => {
+      const v = this.app.workspace.getActiveViewOfType(ProjectDeskView);
+      try { new Notice(await this.askClaude(v), 8000); } catch (e) { new Notice('Ask Claude failed: ' + (e && e.message || e)); }
+    } });
+    this.addCommand({ id: 'convert-old-notes', name: 'Convert old notes (0.2 .notes.md files) to source notes', callback: () => this.convertOldNotes() });
 
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
       const it = file && this.byPath.get(file.path);
       if (!it) return;
       menu.addItem(i => i.setTitle(this.pins[it.p] ? 'Unpin from library' : 'Pin in library').setIcon('star').onClick(() => this.togglePin(it)));
-      menu.addItem(i => i.setTitle('Book notes').setIcon('pencil').onClick(async () => { await this.openItem(it, false); this.toggleNotes(true); }));
+      menu.addItem(i => i.setTitle('Annotate side by side').setIcon('columns-2').onClick(() => this.annotateBook(it)));
+      menu.addItem(i => i.setTitle('Move to a project…').setIcon('folder-input').onClick(() => this.moveToProject(it)));
     }));
-    this.registerEvent(this.app.workspace.on('file-open', file => { if (file && this.byPath.has(file.path)) this.bookOpened(file.path); }));
+    this.registerEvent(this.app.workspace.on('file-open', file => {
+      if (file && this.byPath.has(file.path)) this.bookOpened(file.path);
+      this.app.workspace.iterateAllLeaves(l => this.annotButton(l));
+    }));
+    this.registerEvent(this.app.workspace.on('layout-change', () => this.app.workspace.iterateAllLeaves(l => this.annotButton(l))));
     this.registerEvent(this.app.workspace.on('active-leaf-change', leaf => {
       const f = leaf && leaf.view && leaf.view.file;
       if (f && this.byPath.has(f.path) && leaf.getRoot() === this.app.workspace.rootSplit) { this.readerLeaf = leaf; this.setCurrentBook(f.path); }
     }));
-    // Notes may be written elsewhere (Obsidian, another copy): refresh ✎ marks and the editor on focus.
-    this.registerDomEvent(window, 'focus', () => { this.refreshNoted(); this.notesView()?.refresh(); this.refreshDesk(); });
-    this.registerDomEvent(window, 'beforeunload', () => this.notesView()?.save());
+    this.registerDomEvent(window, 'focus', () => this.refreshDesk());
+    this.setupPdfMenu();
+    this.backupLogSoon = obsidian.debounce(() => this.backupLogFlush().catch(e => this.log('backup log: ' + e)), 5000, true);
+    this.notesSoon = obsidian.debounce(() => this.rebuildNotes(), 700, true);
 
     this.app.workspace.onLayoutReady(async () => {
+      this.app.workspace.detachLeavesOfType(VIEW_NOTES_OLD);
       this.buildCatalog();
-      this.refreshNoted();
+      this.rebuildNotes();
       const rebuild = obsidian.debounce(() => this.buildCatalog(), 1500, true);
-      this.registerEvent(this.app.vault.on('create', rebuild));
-      this.registerEvent(this.app.vault.on('delete', rebuild));
-      this.registerEvent(this.app.vault.on('rename', (file, oldPath) => { this.followRename(file, oldPath); rebuild(); }));
+      this.registerEvent(this.app.vault.on('create', f => { rebuild(); if (f instanceof TFile && f.extension === 'md') this.notesSoon(); }));
+      this.registerEvent(this.app.vault.on('delete', () => { rebuild(); this.notesSoon(); }));
+      this.registerEvent(this.app.vault.on('rename', (file, oldPath) => { this.followRename(file, oldPath); this.noteBackupRename(file, oldPath); rebuild(); this.notesSoon(); }));
       this.registerEvent(this.app.vault.on('modify', file => { if (file.path === this.requestsPath()) this.refreshDesk(); }));
+      this.registerEvent(this.app.metadataCache.on('changed', file => { if (file.extension === 'md') this.notesSoon(); }));
+      this.registerEvent(this.app.metadataCache.on('resolved', () => this.notesSoon()));
       if (this.settings.deskOnStart && !this.app.workspace.getLeavesOfType(VIEW_DESK).length)
         await this.app.workspace.getLeaf('tab').setViewState({ type: VIEW_DESK, active: false });
       if (this.settings.openPanelsOnStart && !this.app.workspace.getLeavesOfType(VIEW_LIBRARY).length) {
         const leaf = this.app.workspace.getLeftLeaf(false);
         if (leaf) await leaf.setViewState({ type: VIEW_LIBRARY, active: true });
       }
-      if (this.settings.openPanelsOnStart && !this.app.workspace.getLeavesOfType(VIEW_NOTES).length) {
-        const leaf = this.app.workspace.getRightLeaf(false);
-        if (leaf) await leaf.setViewState({ type: VIEW_NOTES, active: false });
-      }
       if (this.settings.indexing) this.textIndex.build();
     });
   }
 
   onunload() {
-    try { this.notesView()?.save(); } catch (e) { console.error(e); }
+    this.teardownPdfMenu();
     this.textIndex.stop(false);
     for (const k of STYLE_VARS) document.body.style.removeProperty(k);
+    this.app.workspace.iterateAllLeaves(l => {
+      const v = l.view;
+      if (v && v.__lrAnnot) { try { v.__lrAnnot.remove(); } catch (_) { /* gone */ } v.__lrAnnot = null; }
+      if (v && v.containerEl) v.containerEl.removeClass('lr-annotating');
+    });
   }
+
+  /** For diagnosis: the developer console. */
+  log(msg) { console.log('Library Reader: ' + msg); }
 
   // ------------------------------------------------------------ appearance
   /** Settings -> CSS variables on <body>; styles.css falls back to theme values when one is unset. */
@@ -1565,21 +1855,16 @@ module.exports = class LibraryReader extends Plugin {
     const set = (k, v) => (v === '' || v == null ? b.removeProperty(k) : b.setProperty(k, String(v)));
     set('--lr-title-font', s.titleFont);
     set('--lr-ui-font', s.uiFont);
-    set('--lr-notes-font', s.notesFont);
-    set('--lr-mono-font', s.monoFont);
     set('--lr-title-size', s.titleSize ? s.titleSize + 'px' : '');
     set('--lr-meta-size', s.metaSize ? s.metaSize + 'px' : '');
-    set('--lr-notes-size', s.notesSize ? s.notesSize + 'px' : '');
-    set('--lr-notes-lh', s.notesLineHeight || '');
     set('--lr-row-pad', ROW_PAD[s.rowSpacing] || ROW_PAD.normal);
     set('--lr-accent', s.accentColor);
     set('--lr-pin', s.pinColor);
     set('--lr-hit', s.hitColor);
-    set('--lr-notes-bg', s.notesBackground);
   }
   /** The theme's current value for a colour setting, as #rrggbb for the colour picker. */
   themeColor(key) {
-    const v = { accentColor: 'var(--color-accent)', pinColor: 'var(--color-orange)', hitColor: 'var(--text-highlight-bg)', notesBackground: 'var(--background-primary)' }[key];
+    const v = { accentColor: 'var(--color-accent)', pinColor: 'var(--color-orange)', hitColor: 'var(--text-highlight-bg)' }[key];
     const el = document.body.createDiv();
     el.style.color = v;
     const rgb = getComputedStyle(el).color.match(/[\d.]+/g) || ['0', '0', '0'];
@@ -1609,10 +1894,55 @@ module.exports = class LibraryReader extends Plugin {
     ws.setActiveLeaf(target, { focus: true });
   }
 
+  // ------------------------------------------------------------ folders and files
+  libRoot() { return this.app.vault.adapter.getBasePath(); }
+  /** Catalogue path -> its file on disk, refusing anything outside the vault. */
+  libFile(rel) {
+    const parts = cleanRel(rel);
+    if (!parts) return null;
+    const full = path.join(this.libRoot(), ...parts);
+    return insidePath(this.libRoot(), full) ? full : null;
+  }
+  notesRoot() { return vaultDir(this.settings.notesFolder); }
+  projectsRoot() { return vaultDir(this.settings.projectsFolder); }
+  scriptsDir() { return normalizePath((vaultDir(this.settings.scriptsFolder) || '') + '/Desk Scripts').replace(/^\/+/, ''); }
+  async ensureFolder(dir) {
+    dir = vaultDir(dir);
+    if (!dir) return;
+    let cur = '';
+    for (const part of dir.split('/')) {
+      cur = cur ? cur + '/' + part : part;
+      if (!this.app.vault.getAbstractFileByPath(cur)) { try { await this.app.vault.createFolder(cur); } catch (_) { /* made meanwhile, or differs only in case */ } }
+    }
+  }
+  /** A free vault path '<dir>/<base><ext>', adding ' 2', ' 3'… if taken. */
+  uniquePath(dir, base, ext) {
+    const at = i => normalizePath(`${dir ? dir + '/' : ''}${base}${i > 1 ? ' ' + i : ''}${ext}`);
+    let i = 1;
+    while (this.app.vault.getAbstractFileByPath(at(i))) i++;
+    return at(i);
+  }
+  async openFile(f, mode = 'tab') { const leaf = this.app.workspace.getLeaf(mode); await leaf.openFile(f); return leaf; }
+  /** Show a folder in the file explorer. */
+  reveal(folder) {
+    const fe = this.app.internalPlugins && this.app.internalPlugins.getPluginById('file-explorer');
+    if (fe && fe.instance && fe.instance.revealInFolder) fe.instance.revealInFolder(folder);
+  }
+  /** Text with [[links]] made clickable. */
+  linkText(el, text) {
+    for (const p of String(text).split(/(\[\[[^\]]+\]\])/)) {
+      const m = /^\[\[([^\]|]+)(?:\|([^\]]+))?\]\]$/.exec(p);
+      if (!m) { el.appendText(p); continue; }
+      const a = el.createEl('a', { text: m[2] || m[1].split('/').pop(), cls: 'internal-link' });
+      a.onclick = e => { e.stopPropagation(); this.app.workspace.openLinkText(m[1], '', 'tab'); };
+    }
+  }
+
   // ------------------------------------------------------------ reference desk
-  requestsPath() { return obsidian.normalizePath(this.settings.requestsFile || DEFAULT_SETTINGS.requestsFile); }
-  fixesPath() { return obsidian.normalizePath(this.settings.fixesFile || DEFAULT_SETTINGS.fixesFile); }
+  requestsPath() { return normalizePath(this.settings.requestsFile || DEFAULT_SETTINGS.requestsFile); }
+  fixesPath() { return normalizePath(this.settings.fixesFile || DEFAULT_SETTINGS.fixesFile); }
   deskViews() { return this.app.workspace.getLeavesOfType(VIEW_DESK).map(l => l.view).filter(v => v instanceof ReferenceDeskView); }
+  projectViews() { return this.app.workspace.getLeavesOfType(VIEW_PROJECT).map(l => l.view).filter(v => v instanceof ProjectDeskView); }
   refreshDesk() { for (const v of this.deskViews()) v.schedule(); }
   async openDesk() {
     const ws = this.app.workspace;
@@ -1630,13 +1960,12 @@ module.exports = class LibraryReader extends Plugin {
     v.q.value = q; v.sel = 0; v.build(); v.q.focus();
   }
 
-  /** A short description: 'description' in the book's notes frontmatter, else the PDF's Subject. */
+  /** A short description: 'description' in the book's source note, else the PDF's Subject. */
   async describe(it) {
-    if (this.notedSet.has(it.p)) {
-      try {
-        const d = fmGet(splitNote(readText(this.notes.noteFile(it.p)))[0], 'description');
-        if (d && String(d).trim()) return String(d).trim();
-      } catch (_) { /* no notes file */ }
+    const note = this.noteFor(it.p);
+    if (note) {
+      const fm = (this.app.metadataCache.getFileCache(note) || {}).frontmatter || {};
+      if (fm.description && String(fm.description).trim()) return String(fm.description).trim();
     }
     if (it.e !== 'pdf') return null;
     const c = this.descCache[it.p];
@@ -1658,7 +1987,7 @@ module.exports = class LibraryReader extends Plugin {
   /** PDF metadata read with ranged reads, so even a 500 MB scan costs a few small reads. */
   async pdfMetadata(it) {
     const pdfjs = await obsidian.loadPdfJs();
-    const full = this.notes.libFile(it.p);
+    const full = this.libFile(it.p);
     const fh = await fsp.open(full, 'r');
     let task = null;
     try {
@@ -1679,30 +2008,18 @@ module.exports = class LibraryReader extends Plugin {
     }
   }
 
-  /** The newest dated sections across all notes files: [{ rel, when, ts, text }]. */
+  /** The newest quoted, marked or written line of each of the most recently written notes: [{ rel, note, when, ts, text }]. */
   recentAnnotations(n) {
     const out = [];
-    for (const rel of this.noted.slice(0, 25)) {
-      const nf = this.notes.noteFile(rel);
-      let body, mt;
-      try { body = splitNote(readText(nf))[1]; mt = fs.statSync(nf).mtimeMs; } catch (_) { continue; }
-      const parts = body.split(/^## (\d{4}-\d{2}-\d{2})(?: (\d{1,2}:\d{2}))?[^\n]*$/m);
-      const add = (txt, ts, when) => {
-        const lines = txt.split('\n').map(l => l.trim()).filter(Boolean);
-        if (!lines.length) return;
-        let text = lines.slice(0, 3).join(' ');
-        if (text.length > 220) text = text.slice(0, 217).replace(/\s+\S*$/, '') + '…';
-        out.push({ rel, ts, when, text });
-      };
-      if (parts.length === 1) { add(body, mt, ''); continue; }
-      for (let i = 1; i < parts.length; i += 3) {
-        const d = parts[i], t = parts[i + 1] || '';
-        const ts = Date.parse(d + 'T' + (t ? t.padStart(5, '0') : '00:00')) || mt;
-        add(parts[i + 2] || '', ts, t ? `${d} ${t}` : d);
-      }
+    for (const rel of this.noted.slice(0, n)) {
+      const note = this.noteIndex.get(rel), info = note && this.noteInfo.get(note.path);
+      if (!note) continue;
+      let text = info ? info.last : '';
+      if (text.length > 220) text = text.slice(0, 217).replace(/\s+\S*$/, '') + '…';
+      const ts = note.stat.mtime;
+      out.push({ rel, note, ts, when: `${dayLabel(ts)} ${clock(new Date(ts))}`, text });
     }
-    out.sort((a, b) => b.ts - a.ts);
-    return out.slice(0, n);
+    return out;
   }
 
   /** Books needing a fix, by kind. OCR and "won't open" come from the text index. */
@@ -1759,13 +2076,13 @@ module.exports = class LibraryReader extends Plugin {
     const f = vault.getAbstractFileByPath(fp);
     if (f) { await vault.modify(f, text); return; }
     const dir = fp.includes('/') ? fp.slice(0, fp.lastIndexOf('/')) : '';
-    if (dir && !vault.getAbstractFileByPath(dir)) await vault.createFolder(dir);
+    if (dir) await this.ensureFolder(dir);
     await vault.create(fp, text);
   }
   /** Open the requests file, or with listOnly return its unticked items. */
   async openRequests(listOnly = false) {
     const fp = this.requestsPath();
-    let f = this.app.vault.getAbstractFileByPath(fp);
+    const f = this.app.vault.getAbstractFileByPath(fp);
     if (listOnly) {
       if (!f) return [];
       const txt = await this.app.vault.cachedRead(f);
@@ -1785,27 +2102,678 @@ module.exports = class LibraryReader extends Plugin {
     this.refreshDesk();
   }
 
+  // ------------------------------------------------------------ source notes (CORE's format)
+  /** The book a note is about: its file: property, or the first PDF it embeds (CORE's pdfOf). */
+  pdfOf(f) {
+    if (!(f instanceof TFile) || f.extension !== 'md') return null;
+    const mc = this.app.metadataCache, c = mc.getFileCache(f) || {};
+    const cands = [];
+    const fp = c.frontmatter && c.frontmatter.file;
+    for (const v of Array.isArray(fp) ? fp : fp ? [fp] : []) { const m = /\[\[([^\]|#]+)/.exec(String(v)); cands.push(m ? m[1] : String(v)); }
+    for (const e of c.embeds || []) if (/\.pdf$/i.test(e.link)) cands.push(e.link);
+    for (const l of cands) { if (!BOOK_FILE.test(l)) continue; const t = mc.getFirstLinkpathDest(l, f.path); if (t) return t; }
+    return null;
+  }
+  noteFor(rel) { const f = this.noteIndex.get(rel); return f && this.app.vault.getAbstractFileByPath(f.path) === f ? f : null; }
+  marksOf(rel) { const f = this.noteIndex.get(rel), i = f && this.noteInfo.get(f.path); return i ? i.marks : 0; }
+  /** Which books have notes: every note in the vault whose file: property (or PDF embed) points at a book. */
+  rebuildNotes() {
+    const idx = new Map();
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      const book = this.pdfOf(f);
+      if (!book) continue;
+      const cur = idx.get(book.path);
+      if (!cur || f.stat.mtime > cur.stat.mtime) idx.set(book.path, f);
+    }
+    this.noteIndex = idx;
+    // a source note the catalogue took for a book (the link cache was not ready when it was built): build it again
+    if ([...idx.values()].some(f => this.byPath.has(f.path))) this.buildCatalog();
+    this.noted = [...idx.entries()].sort((a, b) => b[1].stat.mtime - a[1].stat.mtime).map(x => x[0]);
+    this.notedSet = new Set(this.noted);
+    this.refreshLists();
+    this.refreshDesk();
+    for (const v of this.projectViews()) v.render();
+    this.scanNotes();
+  }
+  /** Marks and the newest annotation line of every note, reading only notes changed since the last look. */
+  async scanNotes() {
+    const seq = ++this.scanSeq, keep = new Map();
+    let changed = false;
+    for (const f of this.noteIndex.values()) {
+      const old = this.noteInfo.get(f.path);
+      if (old && old.mtime === f.stat.mtime) { keep.set(f.path, old); continue; }
+      let text;
+      try { text = await this.app.vault.cachedRead(f); } catch (_) { continue; }
+      if (seq !== this.scanSeq) return;
+      keep.set(f.path, Object.assign({ mtime: f.stat.mtime }, readNote(text)));
+      changed = true;
+    }
+    if (seq !== this.scanSeq) return;
+    if (keep.size !== this.noteInfo.size) changed = true;
+    this.noteInfo = keep;
+    if (changed) { this.refreshLists(); this.refreshDesk(); }
+  }
+  /** A source note's text, CORE's frontmatter template (Snippet 8). fm: old frontmatter blocks to keep. */
+  sourceNoteText(book, notePath, o = {}) {
+    const link = this.app.metadataCache.fileToLinktext(book, notePath, false);
+    const keepable = new Set(['Article', 'project', 'Topics', 'tags', 'bibliography', 'created', 'description']);
+    const old = new Map((o.fm || []).map(b => [b.key, b]));
+    const keep = (key, lines) => (keepable.has(key) && old.has(key) && (old.get(key).value || old.get(key).lines.length > 1) ? old.get(key).lines : lines);
+    const L = ['---',
+      `title: ${JSON.stringify(o.title || book.basename)}`,
+      'author:', ...(o.author ? [`  - ${JSON.stringify(o.author)}`] : []),
+      'type: Paper',
+      `file: ${JSON.stringify('[[' + link + ']]')}`,
+      ...keep('Article', ['Article:']),
+      ...keep('project', [o.project ? `project: ${JSON.stringify('[[' + o.project + ']]')}` : 'project:']),
+      ...keep('Topics', ['Topics:']),
+      ...keep('tags', ['tags:']),
+      ...keep('bibliography', ['bibliography:']),
+      ...keep('created', [`created: ${o.created || day()}`])];
+    const known = new Set(['title', 'author', 'type', 'file', 'Article', 'project', 'Topics', 'tags', 'bibliography', 'created', 'pdf', 'size', 'hash']);
+    for (const b of o.fm || []) if (!known.has(b.key)) L.push(...b.lines);
+    L.push('---', '', `![[${link}]]`, '', '');
+    return L.join('\n') + (o.body ? String(o.body).trim() + '\n' : '');
+  }
+  /** The book's source note, made if it has none: in the notes folder mirroring the book's folder, or beside the book in a project. */
+  async makeBookNote(it, o = {}) {
+    const have = this.noteFor(it.p);
+    if (have) return have;
+    const proj = this.projectsRoot();
+    const inProject = proj && inFolder(it.p, proj);
+    const dir = inProject ? it.f : [this.notesRoot(), it.f].filter(Boolean).join('/');
+    await this.ensureFolder(dir);
+    const fp = this.uniquePath(dir, cleanName(it.file.basename), '.md');
+    const projectFile = inProject ? this.projects().find(x => x.hasDesk && inFolder(it.p, this.projectFolder(x.file).path)) : null;
+    const text = this.sourceNoteText(it.file, fp, Object.assign({ title: it.t, author: it.a, project: projectFile ? projectFile.file.basename : '' }, o));
+    const f = await this.app.vault.create(fp, text);
+    this.noteIndex.set(it.p, f);
+    this.noted = [it.p, ...this.noted.filter(x => x !== it.p)];
+    this.notedSet.add(it.p);
+    this.refreshLists();
+    return f;
+  }
+  /** The book on the left, its note on the right ready to type in, the book's embed hidden in the note (CORE's annotate). */
+  async annotate(f) {
+    const book = this.pdfOf(f);
+    if (!book) return new Notice('This note has no PDF in its file property or embeds.');
+    const ws = this.app.workspace;
+    if (!this.canOpenInside((book.extension || '').toLowerCase())) {   // EPUB and the like: the book outside, the note here
+      this.openExternal(book.path);
+      const leaf = await this.openFile(f, 'tab');
+      ws.setActiveLeaf(leaf, { focus: true });
+      return;
+    }
+    const pair = this.annotPair;
+    let left = this.bookLeaf(book.path);
+    if (!left && pair && this.leafAlive(pair.pdfLeaf)) { left = pair.pdfLeaf; await left.openFile(book); }
+    if (!left) { left = ws.getLeaf('tab'); await left.openFile(book); }
+    let right = pair && pair.pdfLeaf === left && this.leafAlive(pair.noteLeaf) ? pair.noteLeaf : null;
+    if (!right) right = ws.createLeafBySplit(left, 'vertical');
+    await right.openFile(f, { state: { mode: 'source' }, active: true });
+    this.annotPair = { pdfLeaf: left, noteLeaf: right, note: f.path };
+    this.readerLeaf = left;
+    if (this.byPath.has(book.path)) this.setCurrentBook(book.path);
+    ws.iterateAllLeaves(l => this.annotButton(l));
+    ws.setActiveLeaf(right, { focus: true });
+    const ed = right.view && right.view.editor;
+    if (ed) { const last = ed.lastLine(); ed.setCursor({ line: last, ch: ed.getLine(last).length }); ed.scrollIntoView({ from: { line: last, ch: 0 }, to: { line: last, ch: 0 } }, true); }
+  }
+  async annotateBook(it) {
+    if (!it) return;
+    let note = this.noteFor(it.p);
+    try { if (!note) note = await this.makeBookNote(it); }
+    catch (e) { this.log('making a note failed: ' + (e && e.stack || e)); return new Notice('Could not make the note: ' + (e && e.message || e)); }
+    if (note) await this.annotate(note);
+  }
+  /** Alt+N: from the book (or anywhere) to its note beside it, made if needed; from the note back to the book. */
+  async toggleNotes() {
+    const ws = this.app.workspace;
+    const v = ws.getActiveViewOfType(MarkdownView);
+    const book = v && v.file ? this.pdfOf(v.file) : null;
+    if (book) {
+      const l = this.bookLeaf(book.path);
+      if (l) { ws.setActiveLeaf(l, { focus: true }); return; }
+      return this.annotate(v.file);
+    }
+    const it = this.currentItem();
+    if (!it) { new Notice('Open a book first, then Alt+N for its notes.'); return; }
+    return this.annotateBook(it);
+  }
+  /** Mark side-by-side notes when a note with a book is open: a button in its header (CORE's annotButton). */
+  annotButton(leaf) {
+    const v = leaf && leaf.view;
+    if (!(v instanceof MarkdownView)) return;
+    const has = !!(v.file && this.pdfOf(v.file));
+    if (has && !v.__lrAnnot) v.__lrAnnot = v.addAction('columns-2', 'Annotate side by side', () => this.annotate(v.file));
+    else if (!has && v.__lrAnnot) { v.__lrAnnot.remove(); v.__lrAnnot = null; }
+    if (v.containerEl) v.containerEl.toggleClass('lr-annotating', !!(this.annotPair && this.annotPair.noteLeaf === leaf && v.file && v.file.path === this.annotPair.note));
+  }
+  leafAlive(l) { let ok = false; if (l) this.app.workspace.iterateAllLeaves(x => { if (x === l) ok = true; }); return ok; }
+  /** The page the PDF beside a note is showing: its own book's viewer first, then CORE's fallbacks. */
+  pageFor(note) {
+    const book = note && this.pdfOf(note);
+    const own = book ? leafPage(this.bookLeaf(book.path)) : null;
+    if (own) return own;
+    const leaves = [this.annotPair && this.annotPair.pdfLeaf, ...this.app.workspace.getLeavesOfType('pdf')].filter(Boolean);
+    for (const l of leaves) { const n = leafPage(l); if (n) return n; }
+    return null;
+  }
+
+  // ------------------------------------------------------------ converting 0.2 notes
+  /** Make a source note in the vault for every old '<book>.notes.md'. The old files are only read. */
+  async convertOldNotes() {
+    const root = (this.settings.legacyNotesFolder || '').trim();
+    if (!root || !fs.existsSync(root)) return new Notice(`No old notes folder at ${root || '(not set)'}. Set it in Settings → Library Reader → Old notes folder.`);
+    if (!this.catalog.length) this.buildCatalog();
+    const found = [];
+    const walk = (dir, relDir) => {
+      let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+      for (const e of ents) {
+        if (e.name.startsWith('.')) continue;
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) walk(full, relDir ? relDir + '/' + e.name : e.name);
+        else if (e.name.endsWith(OLD_NOTE_SUFFIX)) { const book = e.name.slice(0, -OLD_NOTE_SUFFIX.length); found.push([relDir ? relDir + '/' + book : book, full]); }
+      }
+    };
+    walk(root, '');
+    if (!found.length) return new Notice(`No .notes.md files in ${root}.`);
+    const n = new Notice(`Converting ${found.length} old notes…`, 0);
+    const made = [], had = [], missing = [], failed = [];
+    for (const [rel0, full] of found) {
+      let lines, body;
+      try { [lines, body] = splitNote(readText(full)); } catch (e) { failed.push(`${rel0}: ${e.message}`); continue; }
+      const pdf = fmGet(lines, 'pdf');
+      const rel = this.byPath.has(rel0) ? rel0 : (pdf && this.byPath.has(pdf) ? pdf : null);   // the folder layout, else the pdf: key
+      if (!rel) { missing.push(rel0); continue; }
+      if (this.noteFor(rel)) { had.push(rel); continue; }
+      try {
+        let created = fmGet(lines, 'created');
+        if (!created) { try { created = day(fs.statSync(full).mtime); } catch (_) { created = day(); } }
+        const f = await this.makeBookNote(this.byPath.get(rel), { fm: fmBlocks(lines), created, body });
+        made.push(f.path);
+      } catch (e) { failed.push(`${rel}: ${e.message}`); }
+      if ((made.length + had.length) % 20 === 0) n.setMessage && n.setMessage(`Converting old notes… ${made.length + had.length + missing.length + failed.length} of ${found.length}`);
+    }
+    n.hide();
+    const L = [`# Notes conversion ${day()} ${clock()}`, '', `From \`${root}\` (left as it was) to \`${this.notesRoot() || '/'}\`.`, '',
+      `- ${made.length} converted`, `- ${had.length} skipped: the book already had a source note`, `- ${missing.length} skipped: the book is not in the library`, `- ${failed.length} failed`, ''];
+    const sect = (t, rows) => { if (rows.length) L.push(`## ${t}`, '', ...rows.map(r => '- `' + r + '`'), ''); };
+    sect('Book not in the library (renamed or moved outside Obsidian? convert by hand)', missing);
+    sect('Failed', failed);
+    sect('Already had a source note', had);
+    const rp = normalizePath(`${this.notesRoot() ? this.notesRoot() + '/' : ''}_Conversion report ${day()}.md`);
+    await this.writeVaultFile(rp, L.join('\n'));
+    await this.showVaultFile(rp);
+    this.notesSoon();
+    new Notice(`Notes converted: ${made.length}. Skipped ${had.length + missing.length}, failed ${failed.length}. The report is in ${rp}.`, 10000);
+  }
+
+  // ------------------------------------------------------------ right-click in the PDF viewer (from CORE)
+  // With text selected in a PDF, the right-click menu gains: Copy text to note, and Search dictat / Search kodex
+  // when those plugins are enabled in this vault. The items are added to Obsidian's own menu by wrapping
+  // Menu.showAtMouseEvent / showAtPosition for the moment after a right-click on selected PDF text; if Obsidian's
+  // menu never passes through those, a small menu of our own is shown instead.
+  cleanPdfText(s) { return cleanPdfText(s); }
+  pdfBlock(text, page) { return pdfBlock(text, page); }
+  setupPdfMenu() {
+    const plugin = this, proto = Menu && Menu.prototype;
+    this.pdfMenuOn = true; this.pdfCtx = null; this.pdfPatched = [];
+    const hook = doc => this.registerDomEvent(doc, 'contextmenu', ev => this.onPdfContext(ev), true);
+    hook(document);
+    this.registerEvent(this.app.workspace.on('window-open', (_w, win) => hook(win.document)));
+    if (!proto) return this.log('pdf menu: obsidian.Menu not found');
+    for (const name of ['showAtMouseEvent', 'showAtPosition']) {
+      const orig = proto[name];
+      if (typeof orig !== 'function') continue;
+      const wrapped = function (...args) {
+        if (plugin.pdfMenuOn) { try { plugin.addPdfItems(this); } catch (e) { plugin.log('pdf menu: ' + (e && e.stack || e)); } }
+        return orig.apply(this, args);
+      };
+      proto[name] = wrapped;
+      this.pdfPatched.push({ name, orig, wrapped });
+    }
+  }
+  teardownPdfMenu() {
+    this.pdfMenuOn = false;
+    const proto = Menu && Menu.prototype;
+    for (const p of this.pdfPatched || []) if (proto && proto[p.name] === p.wrapped) proto[p.name] = p.orig;
+  }
+  /** Right-click (capture phase, before Obsidian's own handler): remember the selection if it is in a PDF viewer. */
+  onPdfContext(ev) {
+    this.pdfCtx = null;
+    const t = ev.target;
+    if (!t || !t.closest || !t.closest('.pdf-container, .pdfViewer, .textLayer')) return;
+    const win = (t.ownerDocument && t.ownerDocument.defaultView) || window;
+    const raw = String(win.getSelection ? win.getSelection().toString() : '');
+    const text = this.cleanPdfText(raw);
+    if (!text) return;
+    const pageEl = t.closest('.page'), n = pageEl ? parseInt(pageEl.getAttribute('data-page-number'), 10) : 0;
+    let leaf = null;
+    this.app.workspace.iterateAllLeaves(l => { if (!leaf && l.view && l.view.containerEl && l.view.containerEl.contains(t)) leaf = l; });
+    const f = leaf && leaf.view && leaf.view.file;
+    const ctx = { raw, text, page: n || leafPage(leaf) || this.pageFor(null), leaf, file: f && f.extension === 'pdf' ? f : null, ev, done: false, at: Date.now() };
+    this.pdfCtx = ctx;
+    setTimeout(() => {
+      if (ctx.done || this.pdfCtx !== ctx || !this.pdfMenuOn) return;
+      ctx.done = true; this.pdfCtx = null;
+      this.log('pdf menu: Obsidian\'s menu did not pass through the hooked methods; showing our own menu');
+      const menu = new Menu();
+      menu.addItem(i => i.setTitle('Copy').setIcon('copy').onClick(() => navigator.clipboard.writeText(raw)));
+      menu.addSeparator();
+      this.pdfItems(menu, ctx);
+      menu.showAtMouseEvent(ev);
+    }, 150);
+  }
+  /** Called by the wrapped menu methods: adds the items once, to the menu that opens right after a PDF right-click. */
+  addPdfItems(menu) {
+    const c = this.pdfCtx;
+    if (!c || c.done || Date.now() - c.at > 400) return;
+    c.done = true; this.pdfCtx = null;
+    menu.addSeparator();
+    this.pdfItems(menu, c);
+  }
+  pdfItems(menu, c) {
+    menu.addItem(i => i.setTitle('Copy text to note').setIcon('clipboard-paste').onClick(() => this.pdfTextToNote(c)));
+    if (this.lookupPlugin('dictat')) menu.addItem(i => i.setTitle('Search dictat').setIcon('book-a').onClick(() => this.pdfLookup('dictat', c)));
+    if (this.lookupPlugin('kodex-o')) menu.addItem(i => i.setTitle('Search kodex').setIcon('languages').onClick(() => this.pdfLookup('kodex-o', c)));
+  }
+  lookupPlugin(id) { const p = this.app.plugins && this.app.plugins.plugins && this.app.plugins.plugins[id]; return p && typeof p.lookup === 'function' ? p : null; }
+  pdfLookup(id, c) {
+    const p = this.lookupPlugin(id);
+    if (!p) return new Notice(`${id} is not enabled.`);
+    const w = c.text.replace(/^[\p{P}\p{S}\s]+|[\p{P}\p{S}\s]+$/gu, '');
+    if (!w) return;
+    if (w.length > 100) return new Notice('That selection is too long for a dictionary lookup (100 characters at most).');
+    p.lookup(w);
+  }
+  /** The note a PDF quotation goes to: the side-by-side note, else an open note about this PDF, else the book's
+   *  source note (made if the book has none), else ask. */
+  async pdfTextToNote(c) {
+    const ws = this.app.workspace, block = this.pdfBlock(c.text, c.page);
+    const mdLeaves = ws.getLeavesOfType('markdown').filter(l => l.view instanceof MarkdownView && l.view.file);
+    const pair = this.annotPair;
+    let leaf = null, file = null;
+    if (pair && c.leaf && pair.pdfLeaf === c.leaf && mdLeaves.includes(pair.noteLeaf)) leaf = pair.noteLeaf;
+    if (!leaf && c.file) leaf = mdLeaves.find(l => { const p = this.pdfOf(l.view.file); return p && p.path === c.file.path; }) || null;
+    if (leaf) file = leaf.view.file;
+    else if (c.file && this.byPath.has(c.file.path)) {
+      try { file = this.noteFor(c.file.path) || await this.makeBookNote(this.byPath.get(c.file.path)); }
+      catch (e) { this.log('copy to note: ' + (e && e.stack || e)); }
+    }
+    if (!file) {
+      file = await this.askPdfNote(c, mdLeaves);
+      if (!file) return;
+      leaf = mdLeaves.find(l => l.view.file.path === file.path) || null;
+    }
+    const ed = leaf && leaf.view.editor;
+    if (ed) {
+      let pos = ed.getCursor(), pre = '';
+      const line = ed.getLine(pos.line);
+      if (line.trim()) { pos = { line: pos.line, ch: line.length }; pre = '\n\n'; }
+      else if (pos.line > 0 && ed.getLine(pos.line - 1).trim()) pre = '\n';
+      const s = pre + block + '\n\n';
+      ed.replaceRange(s, pos);
+      ed.setCursor(ed.offsetToPos(ed.posToOffset(pos) + s.length));
+    } else {
+      await this.app.vault.process(file, d => (d.trim() ? d.replace(/\s+$/, '') + '\n\n' : '') + block + '\n');
+    }
+    new Notice(`Added to ${file.basename}`, 2500);
+  }
+  async askPdfNote(c, mdLeaves) {
+    const open = new Set(mdLeaves.map(l => l.view.file.path)), rank = new Map();
+    const files = this.app.vault.getMarkdownFiles().filter(f => !f.path.includes('/node_modules/'));
+    for (const f of files) rank.set(f, c.file && (this.pdfOf(f) || {}).path === c.file.path ? 0 : open.has(f.path) ? 1 : 2);
+    files.sort((a, b) => rank.get(a) - rank.get(b) || b.stat.mtime - a.stat.mtime);
+    const r = await pick(this.app, files.map(f => ({ label: f.path, f })), 'Add the text to which note?');
+    return r ? r.f : null;
+  }
+
+  // ------------------------------------------------------------ projects (CORE's, without tasks, deadlines or the Massline)
+  projects() {
+    const root = this.projectsRoot();
+    if (!root) return [];
+    const dir = root + '/', out = [];
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      if (!f.path.startsWith(dir)) continue;
+      const fm = (this.app.metadataCache.getFileCache(f) || {}).frontmatter || {};
+      if (fm.type && fm.type !== 'project') continue;
+      if (!fm.type && f.parent && f.parent.path + '/' !== dir) continue;   // a plain note inside a project's folder
+      out.push({ file: f, title: String(fm.title || f.basename), status: String(fm.status || 'active'), hasDesk: !!this.projectFolder(f) });
+    }
+    return out;
+  }
+  projectTitle(f) { const fm = (this.app.metadataCache.getFileCache(f) || {}).frontmatter || {}; return String(fm.title || f.basename); }
+  /** A project's own folder when it has a desk; null for a lone file in the projects folder. */
+  projectFolder(f) {
+    const root = this.projectsRoot();
+    return root && f && f.parent && f.path.startsWith(root + '/') && f.parent.path !== root ? f.parent : null;
+  }
+  /** Books and source notes in a project's folder, and when anything in it last changed. */
+  projectStats(pr) {
+    const folder = this.projectFolder(pr.file);
+    const out = { books: 0, notes: 0, changed: pr.file.stat.mtime };
+    if (!folder) return out;
+    obsidian.Vault.recurseChildren(folder, x => {
+      if (!(x instanceof TFile)) return;
+      out.changed = Math.max(out.changed, x.stat.mtime);
+      const e = x.extension.toLowerCase();
+      if (e === 'md') { if (x !== pr.file && this.pdfOf(x)) out.notes++; }
+      else if (DOC_EXT.has(e)) out.books++;
+    });
+    return out;
+  }
+  /** Open a project: its desk if it has one, else its file. */
+  async openProject(f) {
+    if (f && f.file) f = f.file;
+    if (!(f instanceof TFile)) return;
+    if (!this.projectFolder(f)) return this.openFile(f, 'tab');
+    const ws = this.app.workspace;
+    let leaf = ws.getLeavesOfType(VIEW_PROJECT).find(l => l.view && l.view.path === f.path);
+    if (!leaf) { leaf = ws.getLeaf('tab'); await leaf.setViewState({ type: VIEW_PROJECT, active: true, state: { path: f.path } }); }
+    ws.revealLeaf(leaf); ws.setActiveLeaf(leaf, { focus: true });
+    return leaf;
+  }
+  /** + new project: a name, then the folder and desk page with its sections, opened. */
+  async newProject() {
+    const root = this.projectsRoot();
+    if (!root) return new Notice('Set a projects folder in Settings → Library Reader first.');
+    const name = await ask(this.app, 'New project', 'What is the project? (a short name)', '');
+    if (!name) return;
+    try {
+      let dir = normalizePath(`${root}/${cleanName(name)}`);
+      for (let i = 2; this.app.vault.getAbstractFileByPath(dir); i++) dir = normalizePath(`${root}/${cleanName(name)} ${i}`);
+      await this.ensureFolder(dir);
+      const text = ['---', 'type: project', `title: ${JSON.stringify(name)}`, 'status: active', `created: ${day()}`, '---', '',
+        `# ${name}`, '', '## Aim', '', '## Key questions', '', '## Key ideas', '', '## Working files', '', '## Notes', '', ''].join('\n');
+      const f = await this.app.vault.create(normalizePath(`${dir}/${projectDeskFileName(name)}`), text);
+      this.refreshDesk();
+      new Notice(`Project made: ${dir}`);
+      await this.openProject(f);
+    } catch (e) { this.log('new project failed: ' + (e && e.stack || e)); new Notice('New project failed: ' + (e && e.message || e), 15000); }
+  }
+  /** Give a lone project file its own folder and desk page: <projects>/<Title>/_<Title>Desk.md. */
+  async makeProjectDesk(f) {
+    try {
+      if (!(f instanceof TFile)) return;
+      if (this.projectFolder(f)) return this.openProject(f);
+      const root = this.projectsRoot();
+      const fm = (this.app.metadataCache.getFileCache(f) || {}).frontmatter || {};
+      const title = String(fm.title || f.basename);
+      let dir = normalizePath(`${root}/${cleanName(title)}`);
+      for (let i = 2; this.app.vault.getAbstractFileByPath(dir); i++) dir = normalizePath(`${root}/${cleanName(title)} ${i}`);
+      await this.ensureFolder(dir);
+      await this.app.vault.process(f, t => {
+        t = t.replace(/\r\n/g, '\n');
+        for (const n of ['Aim', 'Key questions', 'Key ideas', 'Working files']) if (!mdSection(t.split('\n'), n)) t = mdSetSection(t, n, '', 'Notes');
+        return t;
+      });
+      if (!fm.type) await this.app.fileManager.processFrontMatter(f, x => { x.type = 'project'; });
+      await this.app.fileManager.renameFile(f, normalizePath(`${dir}/${projectDeskFileName(title)}`));
+      this.refreshDesk();
+      new Notice(`Project desk made: ${dir}`);
+      return this.openProject(f);
+    } catch (e) { this.log('make desk failed: ' + (e && e.stack || e)); new Notice('Make desk failed: ' + (e && e.message || e), 15000); }
+  }
+  /** A source note beside every PDF in a project's folder that has none (file: points to the PDF, so it opens side by side). */
+  async addProjectSources(deskFile) {
+    const folder = this.projectFolder(deskFile);
+    if (!folder) return 0;
+    const pdfs = [], notes = [];
+    obsidian.Vault.recurseChildren(folder, x => { if (!(x instanceof TFile)) return; if (x.extension.toLowerCase() === 'pdf') pdfs.push(x); else if (x.extension === 'md' && x !== deskFile) notes.push(x); });
+    const have = new Set(notes.map(n => this.pdfOf(n)).filter(Boolean).map(p => p.path));
+    let made = 0;
+    for (const pdf of pdfs.filter(p => !have.has(p.path))) {
+      const fp = this.uniquePath(pdf.parent.path, cleanName(pdf.basename), '.md');
+      const it = this.byPath.get(pdf.path);
+      const [a, t] = it ? [it.a, it.t] : parseName(pdf.basename);
+      await this.app.vault.create(fp, this.sourceNoteText(pdf, fp, { title: t, author: a, project: deskFile.basename }));
+      made++;
+    }
+    if (made) this.notesSoon();
+    return made;
+  }
+  /** Move a book (and its source note) into a project's folder; Obsidian updates the note's links. */
+  async moveToProject(it) {
+    const list = this.projects().filter(x => x.hasDesk && x.status !== 'done');
+    if (!list.length) return new Notice('No project desks yet: start one with + new project on the reference desk.');
+    const r = await pick(this.app, list.map(x => ({ label: x.title, x })), `Move "${it.t}" into which project's folder?`);
+    if (!r) return;
+    const folder = this.projectFolder(r.x.file);
+    if (inFolder(it.p, folder.path)) return new Notice('It is already in that project.');
+    try {
+      const note = this.noteFor(it.p);
+      await this.app.fileManager.renameFile(it.file, this.uniquePath(folder.path, it.file.basename, '.' + it.file.extension));
+      if (note && !inFolder(note.path, folder.path)) {
+        await this.app.fileManager.renameFile(note, this.uniquePath(folder.path, note.basename, '.md'));
+        await this.app.fileManager.processFrontMatter(note, fm => { fm.project = '[[' + r.x.file.basename + ']]'; });
+      }
+      new Notice(`Moved into ${folder.path}${note ? ', with its note' : ''}.`);
+    } catch (e) { this.log('move to project failed: ' + (e && e.stack || e)); new Notice('Move failed: ' + (e && e.message || e), 10000); }
+  }
+
+  // ------------------------------------------------------------ Ask and Tweak (from CORE)
+  /** Open a prompt in a new Claude chat, filled in but not sent; it is also copied. Too long for a link: copied only. */
+  async toClaude(prompt) {
+    let copied = false;
+    try { await navigator.clipboard.writeText(prompt); copied = true; } catch (_) { /* no clipboard */ }
+    const url = 'claude://claude.ai/new?q=' + encodeURIComponent(prompt);
+    if (prompt.length > 13500 || url.length > 30000)
+      return copied ? `Too long to open in Claude directly (${prompt.length} characters), so it was copied: paste it into a new chat.` : 'Too long to open in Claude directly, and copying failed.';
+    if (await this.openInSidebar('https://claude.ai/new?q=' + encodeURIComponent(prompt))) {
+      this.log(`toClaude: ${prompt.length} chars, opened in right sidebar`);
+      return 'Opened in the Claude tab in the right sidebar, filled in but not sent.';
+    }
+    let opened = false;
+    try { const el = require('electron'); if (el && el.shell && el.shell.openExternal) { await el.shell.openExternal(url); opened = true; } } catch (_) { /* no electron */ }
+    if (!opened) { try { window.open(url); opened = true; } catch (_) { /* blocked */ } }
+    this.log(`toClaude: ${prompt.length} chars, opened=${opened}`);
+    return opened ? 'Opened in Claude, filled in but not sent.' : (copied ? 'Could not open Claude; the prompt was copied instead.' : 'Could not open Claude or copy the prompt.');
+  }
+  /** Load a page into the core Web viewer in the right sidebar, reusing the tab already there. False if the viewer is unavailable. */
+  async openInSidebar(url) {
+    try {
+      const ws = this.app.workspace, reg = this.app.viewRegistry;
+      if (!reg || !reg.viewByType || !reg.viewByType['webviewer']) return false;
+      const leaf = ws.getLeavesOfType('webviewer').find(l => l.getRoot() === ws.rightSplit) || ws.getRightLeaf(false);
+      if (!leaf) return false;
+      await leaf.setViewState({ type: 'webviewer', state: { url, navigate: true }, active: false });
+      if (leaf.view.getViewType() !== 'webviewer') return false;
+      ws.revealLeaf(leaf);
+      return true;
+    } catch (e) { this.log('openInSidebar failed: ' + (e && e.stack || e)); return false; }
+  }
+  /** Open the Reading Room's own Claude project, ready for a new chat about a small tweak. */
+  async tweak() {
+    const raw = String(this.settings.claudeProjectId || '').trim();
+    const id = (/project\/([\w-]+)/.exec(raw) || [])[1] || raw;
+    if (!/^[\w-]{8,}$/.test(id)) return 'Tweak needs the Reading Room\'s own Claude project: put its id in Settings → Library Reader → Claude project id.';
+    let opened = false;
+    try { const el = require('electron'); if (el && el.shell && el.shell.openExternal) { await el.shell.openExternal('claude://claude.ai/project/' + id); opened = true; } } catch (_) { /* no electron */ }
+    if (!opened) { try { window.open('https://claude.ai/project/' + id); opened = true; } catch (_) { /* blocked */ } }
+    this.log('tweak: opened=' + opened);
+    return opened ? 'Opened the Reading Room project in Claude.' : 'Could not open the project.';
+  }
+  /** Ask Claude from a desk: the desk's background, then "My question:" for you to finish. */
+  async askClaude(view) { return this.toClaude(await this.askPrompt(view)); }
+  async askPrompt(view) {
+    const L = [];
+    const bookLine = it => `- ${it.a ? it.a + '. ' : ''}${it.t}${it.y ? ` (${it.y})` : ''}`;
+    if (view instanceof ProjectDeskView && view.file()) {
+      const f = view.file();
+      L.push(`I'm at the desk for my reading project "${this.projectTitle(f)}".`);
+      const folder = this.projectFolder(f);
+      if (folder) {
+        const books = [];
+        obsidian.Vault.recurseChildren(folder, x => { if (x instanceof TFile && this.byPath.has(x.path)) books.push(this.byPath.get(x.path)); });
+        if (books.length) L.push('', 'The books in its folder:', ...books.map(bookLine));
+      }
+      L.push('', 'The project page:', '', (await this.app.vault.read(f)).replace(/\r\n/g, '\n').trim());
+    } else {
+      L.push("I'm at the reference desk of my library: the books I read and annotate.");
+      const ps = this.projects().filter(p => p.status !== 'done');
+      L.push('', 'My open reading projects:', ...(ps.length ? ps.map(p => `- ${p.title}`) : ['- (none)']));
+      const newest = this.catalog.filter(it => DOC_EXT.has(it.e)).sort((a, b) => b.c - a.c).slice(0, DESK_ROWS);
+      L.push('', 'The newest books in the library:', ...(newest.length ? newest.map(bookLine) : ['- (none)']));
+    }
+    const now = new Date();
+    return [
+      'Background for a question I am about to ask, from the reading room (my library) I keep in Obsidian. Use it to answer the question at the end; don\'t summarise it back to me.',
+      '', `Today is ${now.toLocaleDateString('en-GB', { weekday: 'long' })} ${day(now)}, ${clock(now)}.`,
+      '', ...L,
+      '', 'My question:', '',
+    ].join('\n');
+  }
+
+  // ------------------------------------------------------------ desk scripts (from CORE)
+  /** The desk scripts: .js files whose first lines carry "// name:" and "// description:". */
+  async deskScripts() {
+    const a = this.app.vault.adapter, dir = this.scriptsDir();
+    if (!(await a.exists(dir))) return [];
+    const out = [];
+    for (const p of (await a.list(dir)).files.filter(p => p.toLowerCase().endsWith('.js')).sort()) {
+      const head = (await a.read(p)).slice(0, 1500);
+      const name = (/^\/\/\s*name:\s*(.+)$/m.exec(head) || [])[1] || p.split('/').pop().replace(/\.js$/i, '');
+      const description = (/^\/\/\s*description:\s*(.+)$/m.exec(head) || [])[1] || '';
+      out.push({ path: p, name: name.trim(), description: description.trim() });
+    }
+    return out;
+  }
+  /** Run a desk script: it is a CommonJS module exporting run(ctx). */
+  async runScript(fp, project) {
+    try {
+      const code = await this.app.vault.adapter.read(fp);
+      const module = { exports: {} };
+      new Function('module', 'exports', 'require', code)(module, module.exports, require);
+      const run = module.exports.run || module.exports;
+      if (typeof run !== 'function') return new Notice(`${fp} has no run() to call.`);
+      this.log('script start: ' + fp + (project ? ' for ' + project.path : ''));
+      await run(this.scriptContext(project));
+    } catch (e) { this.log('script failed: ' + fp + ': ' + (e && e.stack || e)); new Notice('Script failed: ' + (e && e.message || e), 10000); }
+  }
+  async runScriptNamed(key, project) {
+    const s = (await this.deskScripts()).find(x => (x.name + ' ' + x.path).toLowerCase().includes(key));
+    if (!s) return new Notice(`No desk script matching "${key}" in ${this.scriptsDir()}`);
+    return this.runScript(s.path, project);
+  }
+  /** What a script gets: CORE's context, trimmed to what the Reading Room has (no pieces, Massline or calendar). */
+  scriptContext(project) {
+    return { app: this.app, plugin: this, obsidian, project: project || null, piece: null, settings: this.settings,
+      h: { day, clock, parseName, cleanName, agoText, cleanPdfText, pdfBlock, MARK_RE, readNote,
+        mdSection, mdSectionBody, mdSetSection, mdAppendLine, mdBullets,
+        pick: items => pick(this.app, items, 'Choose'), pickLabel: (items, label) => pick(this.app, items, label), ask: (t, p, v) => ask(this.app, t, p, v),
+        catalog: () => this.catalog, book: rel => this.byPath.get(rel) || null, noteFor: rel => this.noteFor(rel), makeBookNote: it => this.makeBookNote(it),
+        annotate: f => this.annotate(f), projects: () => this.projects(), openProject: f => this.openProject(f) } };
+  }
+
+  // ------------------------------------------------------------ backup (from CORE)
+  backupManifestPath() { return path.join(this.libRoot(), this.manifest.dir || `${this.app.vault.configDir}/plugins/library-reader`, 'backup-manifest.json'); }
+  /** Obsidian saw a rename or move: keep it for the next backup and write it in the running backup log. */
+  noteBackupRename(f, old) {
+    const j = this.settings.backupJournal || (this.settings.backupJournal = []);
+    const t = Date.now(), folder = !(f instanceof TFile);
+    if (folder) {   // a folder's move covers the moves of everything in it
+      for (let i = j.length - 1; i >= 0; i--) { const e = j[i]; if (!e.logged && t - e.t < 10000 && e.from !== old && bkUnder(e.from, old) && e.to === bkSwap(e.from, old, f.path)) j.splice(i, 1); }
+    } else if (j.some(e => e.folder && t - e.t < 10000 && bkUnder(old, e.from) && f.path === bkSwap(old, e.from, e.to))) return;
+    j.push({ from: old, to: f.path, folder, t });
+    this.saveState();
+    this.backupLogSoon();
+  }
+  async backupLogFlush() {
+    const j = (this.settings.backupJournal || []).filter(e => !e.logged);
+    if (!j.length) return;
+    const p = await this.backupLogPath();
+    await this.app.vault.adapter.append(p, j.map(e => `- ${bkWhen(e.t)} ${bkVerb(e)} \`${e.from}\` → \`${e.to}\``).join('\n') + '\n');
+    j.forEach(e => { e.logged = true; });
+    await this.saveState();
+  }
+  async backupLogPath() {
+    const p = this.settings.backupLog;
+    if (p && await this.app.vault.adapter.exists(p)) return p;
+    return this.newBackupLog(this.settings.lastBackup || 0);
+  }
+  /** Start a new running log: renames and moves since the backup of `since`. */
+  async newBackupLog(since) {
+    const a = this.app.vault.adapter, dir = vaultDir(this.settings.backupLogFolder) || '_Backups';
+    if (!(await a.exists(dir))) await this.ensureFolder(dir);
+    let p = normalizePath(`${dir}/Backup log ${bkStamp(Date.now())}.md`);
+    for (let i = 2; await a.exists(p); i++) p = normalizePath(`${dir}/Backup log ${bkStamp(Date.now())} (${i}).md`);
+    const head = since ? `# Changes since the backup of ${bkWhen(since)}` : '# Changes before the first backup';
+    await a.write(p, `${head}\n\nRenames and moves made in Obsidian are listed here as they happen. Moves made anywhere else (Explorer, scripts) are found by their contents at the next backup. Each backup adds a section listing everything it carried over to the copy, then starts a new log.\n\n`);
+    this.settings.backupLog = p;
+    await this.saveState();
+    return p;
+  }
+  /** The backup link: bring the copy in step with the library (see "backup" above the settings). */
+  async backup() {
+    if (this.backingUp) return new Notice('A backup is already running.');
+    this.backingUp = true;
+    let n = new Notice('Backup: reading the library…', 0);
+    const say = t => { try { n.setMessage(t); } catch (_) { n.noticeEl.setText(t); } };
+    const mb = b => (b / 1e6).toFixed(0);
+    const started = Date.now();
+    try {
+      const S = this.libRoot(), T = String(this.settings.backupTarget || '').trim();
+      if (!T) throw new Error('no backup folder is set (Settings → Library Reader → Backup folder)');
+      if (insidePath(S, T) || insidePath(T, S)) throw new Error(`the backup folder ${T} and the library ${S} must not be inside one another`);
+      await this.backupLogFlush();
+      if (!(await bkExists(T))) {
+        if (!(await bkExists(path.dirname(T)))) throw new Error(`${path.dirname(T)} isn't there. Is Google Drive running?`);
+        await fsp.mkdir(T);
+      }
+      const mp = this.backupManifestPath();
+      let man = null;
+      try { man = JSON.parse(await fsp.readFile(mp, 'utf8')); } catch (_) { /* first backup */ }
+      if (man && man.target !== T) man = null;
+      const scan = await bkScan(S, k => say(`Backup: reading the library… ${k} files`));
+      if (!scan.files.size) throw new Error('the library looks empty, so nothing was done.');
+      await bkHashAll(S, scan.files, man ? man.files : {}, (d, t, b, tb) => say(`Backup: checking contents… ${d} of ${t} files, ${mb(b)} of ${mb(tb)} MB`));
+      const journal = (this.settings.backupJournal || []).filter(e => e.t <= started);
+      const plan = man ? bkPlan(man, scan, journal) : await bkBaseline(T, scan);
+      if (man && plan.deletes.length > Math.max(25, scan.files.size * 0.05)) {
+        n.hide();
+        if (!(await bkConfirm(this.app, `This backup would delete ${plan.deletes.length} files from the copy`, plan.deletes))) { n = new Notice('Backup cancelled; nothing was changed.'); return; }
+        n = new Notice('Backup: copying…', 0);
+      }
+      const res = await bkRun(S, T, plan, scan, man ? man.files : {}, (d, t) => say(`Backup: bringing the copy in step… ${d} of ${t}`));
+      await fsp.writeFile(mp, JSON.stringify({ at: started, target: T, files: res.files, dirs: [...scan.dirs] }));
+      this.settings.backupJournal = (this.settings.backupJournal || []).filter(e => e.t > started);
+      const logPath = await this.backupLogPath();
+      this.settings.lastBackup = started;
+      await this.app.vault.adapter.append(logPath, bkReport(plan, res, T, started, Date.now()));
+      try { await bkCopy(S, T, logPath); } catch (_) { /* the next backup copies it */ }
+      await this.newBackupLog(started);
+      this.log(`backup: ${plan.baseline ? 'first, ' : ''}${bkSummary(plan)}; ${res.problems.length} problems`);
+      say(`${plan.baseline ? `First backup done: ${plan.adds.length + plan.updates.length} files copied, the rest already matched` : `Backup done: ${bkSummary(plan)}`}${res.problems.length ? `. ${res.problems.length} problems, listed in ${logPath}` : ''}.`);
+      setTimeout(() => n.hide(), 12000);
+      this.refreshDesk();
+    } catch (e) {
+      this.log('backup failed: ' + (e && e.stack || e));
+      say('Backup failed: ' + (e && e.message || e) + '. Nothing after that point was done; the next backup picks up from the last one that finished.');
+      setTimeout(() => n.hide(), 20000);
+    } finally { this.backingUp = false; }
+  }
+
   // ------------------------------------------------------------ state
   saveState() {
     return this.saveData({ settings: this.settings, pins: this.pins, recent: this.recent, ui: this.ui, currentBook: this.currentBook, descCache: this.descCache });
   }
   saveUi(ui) { this.ui = ui; this.saveState(); }
-  libRoot() { return this.app.vault.adapter.getBasePath(); }
-  defaultNotesRoot() { return process.env.LIBRARY_NOTES || path.join(path.dirname(this.libRoot()), 'Notes'); }
-  notesRoot() { return this.settings.notesFolder || this.defaultNotesRoot(); }
 
   // ------------------------------------------------------------ catalogue
   buildCatalog() {
     const t0 = Date.now();
-    const excl = this.settings.excludeFolders.split(/\r?\n/).map(s => s.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
-    const notesRel = NotesStore.inside(this.libRoot(), this.notesRoot()) ? path.relative(this.libRoot(), this.notesRoot()).replace(/\\/g, '/') : null;
-    if (notesRel) excl.push(notesRel);
+    const excl = this.settings.excludeFolders.split(/\r?\n/).map(s => vaultDir(s)).filter(Boolean);
+    // the reading room's own folders are not books
+    excl.push(...[this.notesRoot(), vaultDir(this.settings.scriptsFolder), vaultDir(this.settings.backupLogFolder)].filter(Boolean));
+    const proj = this.projectsRoot();
     const own = new Set([this.requestsPath(), this.fixesPath()]);   // the desk's own files are not books
     const out = [];
     for (const f of this.app.vault.getFiles()) {
       if (SKIP_NAME.test(f.name) || f.name.startsWith('~$') || own.has(f.path)) continue;
       if (f.path.split('/').some(part => part.startsWith('.'))) continue;
-      if (excl.some(x => f.path === x || f.path.startsWith(x + '/'))) continue;
+      if (excl.some(x => inFolder(f.path, x))) continue;
+      if (f.extension === 'md' && ((proj && inFolder(f.path, proj)) || this.pdfOf(f))) continue;   // project pages and source notes
       out.push(makeItem(f));
     }
     out.sort((x, y) => collator.compare(x.a || '\uffff', y.a || '\uffff') || collator.compare(x.t, y.t) || collator.compare(x.p, y.p));
@@ -1835,17 +2803,10 @@ module.exports = class LibraryReader extends Plugin {
     if (p) for (const part of p.split('/')) { node = node.dirs.get(part); if (!node) return null; }
     return node;
   }
-  refreshNoted() {
-    try { this.noted = this.notes.listNoted(); } catch (_) { this.noted = []; }
-    this.notedSet = new Set(this.noted);
-    this.refreshLists();
-    this.refreshDesk();
-  }
   refreshLists() { for (const v of this.libraryViews()) v.build(true); }
 
   // ------------------------------------------------------------ views
   libraryViews() { return this.app.workspace.getLeavesOfType(VIEW_LIBRARY).map(l => l.view).filter(v => v instanceof LibraryView); }
-  notesView() { const l = this.app.workspace.getLeavesOfType(VIEW_NOTES)[0]; return l && l.view instanceof NotesView ? l.view : null; }
   async ensureLeaf(type, side) {
     let leaf = this.app.workspace.getLeavesOfType(type)[0];
     if (!leaf) {
@@ -1870,16 +2831,6 @@ module.exports = class LibraryReader extends Plugin {
       v.focusInput();
     }
   }
-  /** Alt+N: from the book (or anywhere) to its notes; from the notes back to the book. */
-  async toggleNotes(forceNotes = false) {
-    const nv = this.notesView();
-    const inNotes = nv && nv.contentEl.contains(document.activeElement);
-    if (inNotes && !forceNotes) { nv.save(); this.focusBook() || this.focusLibrary(); return; }
-    if (!this.currentBook) { new Notice('Open a book first, then Alt+N for its notes.'); return; }
-    const leaf = await this.ensureLeaf(VIEW_NOTES, 'right');
-    this.app.workspace.setActiveLeaf(leaf, { focus: true });
-    if (leaf.view instanceof NotesView) leaf.view.load(this.currentBook, { focus: true });
-  }
   bookLeaf(rel = this.currentBook) {
     const alive = l => l && l.view && l.view.file && l.view.file.path === rel && l.getRoot() === this.app.workspace.rootSplit;
     if (alive(this.readerLeaf)) return this.readerLeaf;
@@ -1894,15 +2845,12 @@ module.exports = class LibraryReader extends Plugin {
     return true;
   }
   currentItem() { return this.currentBook ? this.byPath.get(this.currentBook) || null : null; }
-  currentPage(rel) { return pdfPage(this.bookLeaf(rel)); }
 
   // ------------------------------------------------------------ books
   setCurrentBook(rel) {
     if (this.currentBook === rel) return;
     this.currentBook = rel;
     this.saveState();
-    const nv = this.notesView();
-    if (nv) nv.load(rel);
     this.refreshLists();
   }
   bookOpened(rel) {
@@ -1915,32 +2863,30 @@ module.exports = class LibraryReader extends Plugin {
     try { return !!this.app.viewRegistry.getTypeByExtension(ext); }
     catch (_) { return ['pdf', 'md', 'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'mp3', 'm4a', 'wav', 'ogg', 'flac', 'mp4', 'webm'].includes(ext); }
   }
-  async openItem(it, newTab) {
+  /** Enter: the book in the reading pane. Shift+Enter ("open to annotate"): the book with its note beside it. */
+  async openItem(it, annotate) {
+    if (annotate && DOC_EXT.has(it.e) && it.e !== 'md') return this.annotateBook(it);
     if (!this.canOpenInside(it.e)) { this.openExternal(it.p); this.bookOpened(it.p); return; }
     const ws = this.app.workspace;
     let leaf;
-    if (newTab) leaf = ws.getLeaf('tab');
+    if (annotate) leaf = ws.getLeaf('tab');
     else {
       const r = this.readerLeaf;
-      leaf = r && r.view && r.getRoot && r.getRoot() === ws.rootSplit ? r : ws.getLeaf(false);
-      if (leaf.view && leaf.view.getViewType() === VIEW_DESK) leaf = ws.getLeaf('tab');
+      leaf = r && r.view && r.getRoot && r.getRoot() === ws.rootSplit && this.leafAlive(r) ? r : ws.getLeaf(false);
+      if (leaf.view && [VIEW_DESK, VIEW_PROJECT].includes(leaf.view.getViewType())) leaf = ws.getLeaf('tab');
+      if (this.annotPair && leaf === this.annotPair.noteLeaf) leaf = this.leafAlive(this.annotPair.pdfLeaf) ? this.annotPair.pdfLeaf : ws.getLeaf('tab');
     }
-    await leaf.openFile(it.file, { active: !!newTab });
+    await leaf.openFile(it.file, { active: !!annotate });
     this.readerLeaf = leaf;
     this.bookOpened(it.p);
-    if (newTab) {   // "open to annotate": the book in its own tab with its notes beside it
-      ws.setActiveLeaf(leaf, { focus: true });
-      await this.ensureLeaf(VIEW_NOTES, 'right');
-      ws.setActiveLeaf(leaf, { focus: true });
-    }
   }
   async openAt(rel, page, term, entireWord) {
     const it = this.byPath.get(rel);
     if (!it) return;
     const ws = this.app.workspace;
     let leaf = this.bookLeaf(rel);
-    if (!leaf) { const r = this.readerLeaf; leaf = r && r.getRoot && r.getRoot() === ws.rootSplit ? r : ws.getLeaf(false); }
-    if (leaf.view && leaf.view.getViewType() === VIEW_DESK) leaf = ws.getLeaf('tab');
+    if (!leaf) { const r = this.readerLeaf; leaf = r && r.getRoot && r.getRoot() === ws.rootSplit && this.leafAlive(r) ? r : ws.getLeaf(false); }
+    if (leaf.view && [VIEW_DESK, VIEW_PROJECT].includes(leaf.view.getViewType())) leaf = ws.getLeaf('tab');
     await leaf.openFile(it.file, { active: false, eState: { subpath: '#page=' + page } });
     this.readerLeaf = leaf;
     if (this.currentBook !== rel) this.bookOpened(rel);
@@ -1959,51 +2905,43 @@ module.exports = class LibraryReader extends Plugin {
   }
   openExternal(rel) {
     try { this.app.openWithDefaultApp(rel); }
-    catch (_) { require('electron').shell.openPath(this.notes.libFile(rel)); }
+    catch (_) { require('electron').shell.openPath(this.libFile(rel)); }
   }
   togglePin(it) {
     if (!it) return;
     if (this.pins[it.p]) delete this.pins[it.p]; else this.pins[it.p] = Date.now();
     this.saveState();
     this.refreshLists();
-    this.notesView()?.syncPin();
+    this.refreshDesk();
   }
   itemMenu(it) {
     const m = new Menu();
     m.addItem(i => i.setTitle('Open').setIcon('book-open').onClick(() => this.openItem(it, false)));
-    m.addItem(i => i.setTitle('Open to annotate (new tab)').setIcon('file-plus').onClick(() => this.openItem(it, true)));
+    m.addItem(i => i.setTitle('Annotate side by side').setIcon('columns-2').onClick(() => this.annotateBook(it)));
     m.addItem(i => i.setTitle('Open in default program').setIcon('external-link').onClick(() => this.openExternal(it.p)));
     m.addItem(i => i.setTitle(this.pins[it.p] ? 'Unpin' : 'Pin').setIcon('star').onClick(() => this.togglePin(it)));
+    m.addItem(i => i.setTitle('Move to a project…').setIcon('folder-input').onClick(() => this.moveToProject(it)));
     return m;
   }
-  /** A book renamed inside Obsidian takes its notes along (same rule as the relink offer). */
+  /** A file or folder renamed inside Obsidian: pins, Recent, the current book and open project desks follow it.
+   *  (The note's file: link and embed are updated by Obsidian itself.) */
   followRename(file, oldPath) {
     try {
-      if (!file || !('extension' in file)) return;
-      const nv = this.notesView();
-      const open = nv && nv.doc && nv.doc.rel === oldPath ? nv.doc : null;
-      const pending = open && open.dirty ? nv.ta.value : null;
-      const src = this.notes.noteFile(oldPath), dst = this.notes.noteFile(file.path);
-      if (src && dst && isFile(src) && !fs.existsSync(dst)) {
-        const [lines, body] = splitNote(readText(src));
-        fmSet(lines, 'pdf', JSON.stringify(file.path));
-        writeAtomic(dst, joinNote(lines, body));
-        fs.unlinkSync(src);
-        new Notice('Library: moved the notes along with the renamed book.');
-      }
-      if (this.currentBook === oldPath) this.currentBook = file.path;
-      if (this.readerLeaf && this.readerLeaf.view && this.readerLeaf.view.file === file) this.setCurrentBook(file.path);
-      if (open) {   // the editor had this book: reopen it under the new name, keeping unsaved text
-        clearTimeout(nv.timer);
-        nv.draftDel(oldPath);
-        nv.doc = null;
-        nv.load(file.path, { force: true });
-        if (pending !== null && nv.doc) { nv.ta.value = pending; nv.doc.dirty = true; nv.save(); }
-      }
-      this.refreshNoted();
-    } catch (e) { console.error('Library Reader: could not move notes after rename', e); }
+      const swap = p => bkSwap(p, oldPath, file.path);
+      let changed = false;
+      const pins = {};
+      for (const [k, v] of Object.entries(this.pins)) { const n = swap(k); if (n !== k) changed = true; pins[n] = v; }
+      this.pins = pins;
+      this.recent = this.recent.map(([p, t]) => { const n = swap(p); if (n !== p) changed = true; return [n, t]; });
+      if (this.currentBook && swap(this.currentBook) !== this.currentBook) { this.currentBook = swap(this.currentBook); changed = true; }
+      for (const k of Object.keys(this.descCache)) { const n = swap(k); if (n !== k) { this.descCache[n] = this.descCache[k]; delete this.descCache[k]; changed = true; } }
+      if (this.annotPair) this.annotPair.note = swap(this.annotPair.note);
+      for (const v of this.projectViews()) if (v.path) { const n = swap(v.path); if (n !== v.path) { v.path = n; v.render(); } }
+      if (changed) this.saveState();
+    } catch (e) { console.error('Library Reader: could not follow a rename', e); }
   }
 };
 
 // exposed for the headless tests in the plugin's test script
-module.exports.__test = { parseName, searchCatalog, splitNote, fmGet, fmSet, joinNote, buildMatcher, findInPage, windowAround, pageText, fold, foldMap, NotesStore, norm };
+module.exports.__test = { parseName, searchCatalog, splitNote, fmGet, fmBlocks, buildMatcher, findInPage, windowAround, pageText, fold, foldMap, norm,
+  cleanName, cleanPdfText, pdfBlock, readNote, MARK_RE, mdSection, mdSectionBody, mdSetSection, mdAppendLine, mdBullets, projectDeskFileName, vaultDir, inFolder, bkPlan, bkSwap };
