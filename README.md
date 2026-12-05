@@ -52,9 +52,10 @@ created: 2026-12-03
 claim: action is the only activity that goes on directly between people
 ```
 
-- **Where notes go.** Notes go in the notes folder (`_Notes` by default), mirroring the library's folders: `_Notes/Arendt, Hannah/Arendt, Hannah. The Human Condition.md`. A book inside a project folder gets its note beside it instead.
+- **Where notes go.** A new note goes beside its book, as in CORE: `Arendt, Hannah/Arendt, Hannah. The Human Condition.md`. Notes already in the notes folder (`_Notes` by default) still work.
 - **How a note finds its book.** Through its `file:` property, or the first PDF it embeds. Any note in the vault that points at a book counts as that book's note, wherever it is.
 - **Alt+N** opens the current book's note beside it, PDF on the left and note on the right, with the cursor at the end, ready to type. The note is made the first time. Pressed in the note, Alt+N goes back to the book. **Shift+Enter** in the library and **Annotate side by side** in a book's menu do the same.
+- **Make note** (the pencil in a library PDF's header) does the same in one click: it makes `<Book>.md` beside the PDF, in CORE's source-note format with `title` and `author` read from the file name, and opens the two side by side. If the note already exists the button reads **Open note** and just opens it.
 - **The book's embed** at the top of the note is hidden while the note sits beside its book, so the PDF isn't shown twice.
 - **Quoting.** Select text in the PDF, right-click, and choose **Copy text to note**. It goes into the note as `> text (p. N)`. Broken lines are joined, hyphenated words mended and ligatures fixed. If the dictat or kodex plugins are enabled, **Search dictat** and **Search kodex** appear in the same menu.
 - **Alt+G** inserts `(p. N) ` with the page the PDF beside the note is showing.
@@ -173,7 +174,7 @@ The **backup** link (or the *Back up the library* command) keeps a copy of the w
 
 ## Text search
 
-- Finds a phrase in **This book** or the **Whole library**. Accents and case are ignored, with options for whole word and regular expression.
+- Finds a phrase in **This book**, the **Author** folder (the open book's author, subfolders included) or the **Whole library**. Accents and case are ignored, with options for whole word and regular expression.
 - Each hit shows its page number and 20 words on each side (configurable). Library results are grouped by book, with a count per book.
 - **Enter** or a click jumps to the page in the viewer and highlights the term. **Up** and **Down** move between hits, and **Esc** returns to the book.
 - Text is read per page with pdf.js. Line-end hyphenation is rejoined (`phenom-` + `enology`), and loose accents from TeX-made PDFs are recombined (`F¨ur` → `Für`).
@@ -261,7 +262,7 @@ These commands have no default key but can be given one:
 
 | What | Where |
 |---|---|
-| Source notes | `_Notes/…/<book>.md`, or beside the book in a project folder |
+| Source notes | `<book>.md` beside the book (older ones stay in `_Notes/…`) |
 | Projects | `_Projects/<Title>/_<Title>Desk.md`, with the project's books and notes |
 | Desk scripts | `_Code/Desk Scripts/*.js` |
 | Backup logs | `_Backups/` |

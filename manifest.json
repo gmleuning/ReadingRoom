@@ -1,7 +1,7 @@
 {
   "id": "library-reader",
   "name": "Library Reader",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "minAppVersion": "1.5.0",
   "description": "Turns a vault of PDFs into a reading room: keyboard-first catalogue, CORE-format source notes opened beside the book, full-text search with context, project desks, and an AAAAARG-style reference desk with Scripts, Ask, Tweak and backup.",
   "author": "Grant Leuning",

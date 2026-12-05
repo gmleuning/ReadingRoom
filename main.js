@@ -6,7 +6,7 @@
  *  - Source notes, in CORE's format: one Markdown note per book inside the vault, opened in
  *    Obsidian's own editor beside the PDF (Alt+N). Quotations come in from the PDF's right-click
  *    menu as '> text (p. N)'; Alt+G inserts '(p. N) '.
- *  - Text search view: find a phrase in this book or the whole library, 20 words each side.
+ *  - Text search view: find a phrase in this book, its author's folder (with subfolders) or the whole library, 20 words each side.
  *  - Reference desk (main tab, after AAAAARG as CORE draws it): newest books, projects, recently
  *    opened, recent annotations, requests and books needing fixes; Scripts, Ask, Tweak and backup.
  *  - Project desks: a folder per project with its desk page, key questions, key ideas and working files.
@@ -33,7 +33,7 @@ const RECENT_MAX = 200;
 const DEFAULT_SETTINGS = {
   // library
   notesFormat: 'core',        // 0.3: source notes inside the vault (0.2 kept '<book>.notes.md' outside it)
-  notesFolder: '_Notes',      // vault folder of source notes, mirroring the library's folders
+  notesFolder: '_Notes',      // old vault folder of source notes; new notes go beside their book
   legacyNotesFolder: '',      // the old '<book>.notes.md' folder outside the vault, for "Convert old notes"
   excludeFolders: '',         // vault folders that are not part of the library (one per line)
   listCap: 400,               // rows shown outside Folders view
@@ -846,6 +846,10 @@ class LibraryView extends ItemView {
 }
 
 // ================================================================ Text search view
+/** The folder searched as "Author": two levels deep (Sources/<Author>), so a book in a subfolder still searches the whole author. */
+const authorDir = f => String(f || '').split('/').slice(0, 2).join('/');
+const SCOPE_HINT = { author: "Press Enter to search this author's folder.", library: 'Press Enter to search the library.' };
+
 class TextSearchView extends ItemView {
   constructor(leaf, plugin) {
     super(leaf);
@@ -869,6 +873,7 @@ class TextSearchView extends ItemView {
     const seg = opts.createDiv('lr-seg');
     this.scopeBtns = {
       book: seg.createEl('button', { text: 'This book' }),
+      author: seg.createEl('button', { text: 'Author', attr: { title: "Search every PDF in the open book's author folder, including subfolders" } }),
       library: seg.createEl('button', { text: 'Whole library' }),
     };
     for (const [k, b] of Object.entries(this.scopeBtns)) b.addEventListener('click', () => this.setScope(k));
@@ -901,16 +906,16 @@ class TextSearchView extends ItemView {
   setScope(s, focus = true) {
     this.scope = s;
     for (const [k, b] of Object.entries(this.scopeBtns)) b.toggleClass('lr-on', k === s);
-    this.q.placeholder = s === 'book' ? 'Find in this book' : 'Find in the whole library (Enter)';
+    this.q.placeholder = { book: 'Find in this book', author: "Find in this author's folder (Enter)", library: 'Find in the whole library (Enter)' }[s];
     this.renderIndexLine();
     this.run++; this.clearResults();
     if (this.q.value.trim() && s === 'book') this.search();
-    else this.info.setText(s === 'library' && this.q.value.trim() ? 'Press Enter to search the library.' : '');
+    else this.info.setText(s !== 'book' && this.q.value.trim() ? SCOPE_HINT[s] : '');
     if (focus) this.q.focus();
   }
   schedule(now) {
     clearTimeout(this.timer);
-    if (this.scope === 'library' && !now) { this.info.setText(this.q.value.trim() ? 'Press Enter to search the library.' : ''); return; }
+    if (this.scope !== 'book' && !now) { this.info.setText(this.q.value.trim() ? SCOPE_HINT[this.scope] : ''); return; }
     this.timer = window.setTimeout(() => this.search(), now ? 0 : 250);
   }
   clearResults() { this.results.empty(); this.hits = []; this.sel = -1; }
@@ -961,11 +966,23 @@ class TextSearchView extends ItemView {
       if (this.hits.length) this.select(0, false);
       return;
     }
-    // whole library: stream through indexed books
+    // author folder or whole library: stream through books
     const ti = this.plugin.textIndex;
     await ti.loadMeta();
-    const books = this.plugin.catalog.filter(it => it.e === 'pdf' && ti.fresh(it));
-    const notIndexed = this.plugin.catalog.filter(it => it.e === 'pdf').length - books.length;
+    if (token !== this.run) return;
+    let books, notIndexed = 0, where = 'the indexed books';
+    if (this.scope === 'author') {
+      // every PDF in the folder and below; books not indexed yet are read now (and indexed)
+      const cur = this.plugin.currentItem();
+      if (!cur) { this.info.setText('Open a book first.'); return; }
+      const dir = authorDir(cur.f);
+      books = this.plugin.catalog.filter(it => it.e === 'pdf' && (it.f === dir || inFolder(it.f, dir)));
+      books.sort((a, b) => (b.p === cur.p) - (a.p === cur.p));   // the open book first
+      where = dir ? `“${dir.split('/').pop()}” and its subfolders` : 'the top folder';
+    } else {
+      books = this.plugin.catalog.filter(it => it.e === 'pdf' && ti.fresh(it));
+      notIndexed = this.plugin.catalog.filter(it => it.e === 'pdf').length - books.length;
+    }
     const stopBtn = createEl('button', { text: 'Stop' });
     stopBtn.addEventListener('click', () => { this.run++; stopBtn.remove(); this.info.firstChild && this.info.firstChild.appendText(' (stopped)'); });
     let searched = 0, last = 0;
@@ -979,18 +996,20 @@ class TextSearchView extends ItemView {
     progress(false);
     for (const it of books) {
       if (token !== this.run) return;
-      const m = ti.meta.get(it.p);
       searched++;
-      if (m.error || m.noText) continue;
+      const m0 = ti.fresh(it) && ti.meta.get(it.p);
+      if (m0 && (m0.error || m0.noText)) continue;
       let pages;
       try { pages = await ti.pages(it); } catch (_) { continue; }
       if (token !== this.run) return;
+      const m = ti.meta.get(it.p);
+      if (m && m.noText) continue;
       this.searchBook(it, pages, ctx, true);
       if (Date.now() - last > 150) { last = Date.now(); progress(false); await sleep(0); }
     }
     if (token !== this.run) return;
     progress(true);
-    if (!ctx.total) this.results.createDiv({ cls: 'lr-note', text: 'No matches in the indexed books.' });
+    if (!ctx.total) this.results.createDiv({ cls: 'lr-note', text: `No matches in ${where}.` });
     if (this.hits.length && this.sel < 0) this.select(0, false);
   }
   searchBook(it, pages, ctx, grouped) {
@@ -1039,7 +1058,7 @@ class TextSearchView extends ItemView {
     else if (e.key === 'ArrowUp') { done(); this.select(this.sel - 1); }
     else if (e.key === 'Enter') {
       done();
-      // in the box: Enter runs a library search, or opens the selected hit in this book
+      // in the box: Enter runs an author or library search, or opens the selected hit in this book
       if (e.target === this.q && (this.sel < 0 || this.searchedKey !== this.key())) {
         clearTimeout(this.timer);
         return this.search();
@@ -1652,7 +1671,7 @@ class LibrarySettingTab extends PluginSettingTab {
     containerEl.empty();
 
     containerEl.createEl('h3', { text: 'Library and notes' });
-    this.text(containerEl, 'Notes folder', 'Vault folder for the source notes, mirroring the library\'s folders (a book in a project folder gets its note beside it instead). It is left out of the catalogue.', 'notesFolder', folders);
+    this.text(containerEl, 'Notes folder', 'Old vault folder of source notes. New notes are made beside their book, as in CORE; notes already here still work. It is left out of the catalogue.', 'notesFolder', folders);
     new Setting(containerEl).setName('Folders left out of the library')
       .setDesc('Vault folders that are not books, one per line. The notes, scripts and backup-log folders are left out on their own; keep the projects folder out of this list, so books moved into a project stay in the catalogue.')
       .addTextArea(t => t.setValue(p.settings.excludeFolders).onChange(async v => {
@@ -1776,7 +1795,7 @@ module.exports = class LibraryReader extends Plugin {
     this.addCommand({ id: 'annotate-side-by-side', name: 'Annotate side by side (PDF left, note right)', checkCallback: chk => { const f = this.app.workspace.getActiveFile(); if (!f || !this.pdfOf(f)) return false; if (!chk) this.annotate(f); return true; } });
     this.addCommand({ id: 'insert-pdf-page', name: 'Insert the PDF\'s current page', hotkeys: [{ modifiers: ['Alt'], key: 'g' }],
       editorCallback: (ed, view) => { const p = this.pageFor(view && view.file); if (!p) return new Notice('No PDF open beside this note.'); ed.replaceSelection(`(p. ${p}) `); } });
-    this.addCommand({ id: 'text-search', name: 'Text search in this book or the library', hotkeys: [{ modifiers: ['Alt'], key: 'f' }], callback: () => this.openTextSearch() });
+    this.addCommand({ id: 'text-search', name: "Text search in this book, its author's folder, or the library", hotkeys: [{ modifiers: ['Alt'], key: 'f' }], callback: () => this.openTextSearch() });
     this.addCommand({ id: 'open-rogetta', name: 'Open Rogetta (web reference)', hotkeys: [{ modifiers: ['Alt'], key: 'r' }], callback: () => this.toggleRogetta() });
     this.addCommand({ id: 'toggle-pin', name: 'Pin or unpin the current book', callback: () => this.togglePin(this.currentItem()) });
     this.addCommand({ id: 'open-external', name: 'Open the current book in the default program', callback: () => this.currentBook && this.openExternal(this.currentBook) });
@@ -2175,14 +2194,13 @@ module.exports = class LibraryReader extends Plugin {
     L.push('---', '', `![[${link}]]`, '', '');
     return L.join('\n') + (o.body ? String(o.body).trim() + '\n' : '');
   }
-  /** The book's source note, made if it has none: in the notes folder mirroring the book's folder, or beside the book in a project. */
+  /** The book's source note, made if it has none: '<Book>.md' beside the book, as CORE does (addProjectSources). */
   async makeBookNote(it, o = {}) {
     const have = this.noteFor(it.p);
     if (have) return have;
     const proj = this.projectsRoot();
     const inProject = proj && inFolder(it.p, proj);
-    const dir = inProject ? it.f : [this.notesRoot(), it.f].filter(Boolean).join('/');
-    await this.ensureFolder(dir);
+    const dir = it.f;
     const fp = this.uniquePath(dir, cleanName(it.file.basename), '.md');
     const projectFile = inProject ? this.projects().find(x => x.hasDesk && inFolder(it.p, this.projectFolder(x.file).path)) : null;
     const text = this.sourceNoteText(it.file, fp, Object.assign({ title: it.t, author: it.a, project: projectFile ? projectFile.file.basename : '' }, o));
@@ -2191,6 +2209,7 @@ module.exports = class LibraryReader extends Plugin {
     this.noted = [it.p, ...this.noted.filter(x => x !== it.p)];
     this.notedSet.add(it.p);
     this.refreshLists();
+    this.app.workspace.iterateAllLeaves(l => this.annotButton(l));
     return f;
   }
   /** The book on the left, its note on the right ready to type in, the book's embed hidden in the note (CORE's annotate). */
@@ -2243,11 +2262,20 @@ module.exports = class LibraryReader extends Plugin {
   /** Mark side-by-side notes when a note with a book is open: a button in its header (CORE's annotButton). */
   annotButton(leaf) {
     const v = leaf && leaf.view;
+    if (v && v.getViewType && v.getViewType() === 'pdf') return this.noteButton(v);
     if (!(v instanceof MarkdownView)) return;
     const has = !!(v.file && this.pdfOf(v.file));
     if (has && !v.__lrAnnot) v.__lrAnnot = v.addAction('columns-2', 'Annotate side by side', () => this.annotate(v.file));
     else if (!has && v.__lrAnnot) { v.__lrAnnot.remove(); v.__lrAnnot = null; }
     if (v.containerEl) v.containerEl.toggleClass('lr-annotating', !!(this.annotPair && this.annotPair.noteLeaf === leaf && v.file && v.file.path === this.annotPair.note));
+  }
+  /** Make-note button in a library PDF's header: makes '<Book>.md' beside it if there is none, then opens the two side by side. */
+  noteButton(v) {
+    const it = v.file && this.byPath.get(v.file.path);
+    if (!it) { if (v.__lrNote) { v.__lrNote.remove(); v.__lrNote = null; } return; }
+    if (!v.__lrNote) v.__lrNote = v.addAction('pencil', 'Make note', () => this.annotateBook(v.file && this.byPath.get(v.file.path)));
+    const label = this.noteFor(it.p) ? 'Open note' : 'Make note';
+    v.__lrNote.setAttribute('aria-label', label);
   }
   leafAlive(l) { let ok = false; if (l) this.app.workspace.iterateAllLeaves(x => { if (x === l) ok = true; }); return ok; }
   /** The page the PDF beside a note is showing: its own book's viewer first, then CORE's fallbacks. */
@@ -2296,7 +2324,7 @@ module.exports = class LibraryReader extends Plugin {
       if ((made.length + had.length) % 20 === 0) n.setMessage && n.setMessage(`Converting old notes… ${made.length + had.length + missing.length + failed.length} of ${found.length}`);
     }
     n.hide();
-    const L = [`# Notes conversion ${day()} ${clock()}`, '', `From \`${root}\` (left as it was) to \`${this.notesRoot() || '/'}\`.`, '',
+    const L = [`# Notes conversion ${day()} ${clock()}`, '', `From \`${root}\` (left as it was) to a note beside each book.`, '',
       `- ${made.length} converted`, `- ${had.length} skipped: the book already had a source note`, `- ${missing.length} skipped: the book is not in the library`, `- ${failed.length} failed`, ''];
     const sect = (t, rows) => { if (rows.length) L.push(`## ${t}`, '', ...rows.map(r => '- `' + r + '`'), ''); };
     sect('Book not in the library (renamed or moved outside Obsidian? convert by hand)', missing);
